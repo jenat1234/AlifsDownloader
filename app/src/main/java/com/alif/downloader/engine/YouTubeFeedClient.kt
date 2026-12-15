@@ -1,5 +1,6 @@
 package com.alif.downloader.engine
 
+import android.webkit.CookieManager
 import com.alif.downloader.data.YouTubeFeedVideo
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -10,11 +11,44 @@ import org.json.JSONObject
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 
 object YouTubeFeedClient {
 
     private const val SEARCH_URL = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
     private const val BROWSE_URL = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false"
+    private const val ORIGIN = "https://www.youtube.com"
+
+    fun isSignedIn(): Boolean {
+        val c1 = runCatching { CookieManager.getInstance().getCookie(ORIGIN).orEmpty() }.getOrDefault("")
+        val c2 = runCatching { CookieManager.getInstance().getCookie("https://m.youtube.com").orEmpty() }.getOrDefault("")
+        val all = "$c1; $c2"
+        return all.contains("SAPISID=") || all.contains("__Secure-3PAPISID=") || all.contains("SID=")
+    }
+
+    fun signOut() {
+        runCatching {
+            val cm = CookieManager.getInstance()
+            cm.removeAllCookies(null)
+            cm.flush()
+        }
+    }
+
+    private fun extractCookieValue(cookies: String, name: String): String? {
+        return cookies.split(";")
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("$name=") }
+            ?.substringAfter("=")
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    private fun buildSapisidHash(sapisid: String): String {
+        val ts = (System.currentTimeMillis() / 1000L).toString()
+        val raw = "$ts $sapisid $ORIGIN"
+        val digest = MessageDigest.getInstance("SHA-1").digest(raw.toByteArray(Charsets.UTF_8))
+        val hex = digest.joinToString("") { "%02x".format(it) }
+        return "SAPISIDHASH ${ts}_$hex"
+    }
 
     private fun buildContextBody(extra: Map<String, Any>): String {
         val client = JSONObject().apply {
@@ -33,16 +67,32 @@ object YouTubeFeedClient {
 
     private fun postJson(endpoint: String, body: String): JSONObject? {
         return runCatching {
+            val cookies = runCatching {
+                CookieManager.getInstance().getCookie(ORIGIN).orEmpty()
+            }.getOrDefault("")
+            val sapisid = extractCookieValue(cookies, "SAPISID")
+                ?: extractCookieValue(cookies, "__Secure-3PAPISID")
+
             val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 10000
                 readTimeout = 12000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("Origin", ORIGIN)
+                setRequestProperty("Referer", "$ORIGIN/")
                 setRequestProperty(
                     "User-Agent",
                     "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
                 )
+                if (cookies.isNotBlank()) {
+                    setRequestProperty("Cookie", cookies)
+                }
+                if (sapisid != null) {
+                    val auth = buildSapisidHash(sapisid)
+                    setRequestProperty("Authorization", auth)
+                    setRequestProperty("X-Origin", ORIGIN)
+                }
             }
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
             val code = conn.responseCode
@@ -52,12 +102,31 @@ object YouTubeFeedClient {
         }.getOrNull()
     }
 
-    suspend fun fetchHomeFeed(query: String): List<YouTubeFeedVideo> = withContext(Dispatchers.IO) {
-        val json = postJson(SEARCH_URL, buildContextBody(mapOf("query" to query)))
-        val parsed = if (json != null) extractVideos(json, shortsOnly = false) else emptyList()
-        if (parsed.isNotEmpty()) return@withContext parsed
-        val browseJson = postJson(BROWSE_URL, buildContextBody(mapOf("browseId" to "FEtrending")))
-        if (browseJson != null) extractVideos(browseJson, shortsOnly = false) else emptyList()
+    suspend fun fetchHomeFeed(query: String, usePersonalizedHome: Boolean = false): List<YouTubeFeedVideo> =
+        withContext(Dispatchers.IO) {
+            if (usePersonalizedHome && isSignedIn()) {
+                val homeJson = postJson(BROWSE_URL, buildContextBody(mapOf("browseId" to "FEwhat_to_watch")))
+                val homeVideos = if (homeJson != null) extractVideos(homeJson, shortsOnly = false) else emptyList()
+                if (homeVideos.isNotEmpty()) return@withContext homeVideos
+            }
+            val json = postJson(SEARCH_URL, buildContextBody(mapOf("query" to query)))
+            val parsed = if (json != null) extractVideos(json, shortsOnly = false) else emptyList()
+            if (parsed.isNotEmpty()) return@withContext parsed
+            val browseJson = postJson(BROWSE_URL, buildContextBody(mapOf("browseId" to "FEtrending")))
+            if (browseJson != null) extractVideos(browseJson, shortsOnly = false) else emptyList()
+        }
+
+    
+    suspend fun fetchSubscriptions(): List<YouTubeFeedVideo> = withContext(Dispatchers.IO) {
+        if (!isSignedIn()) return@withContext emptyList()
+        val json = postJson(BROWSE_URL, buildContextBody(mapOf("browseId" to "FEsubscriptions")))
+        if (json != null) extractVideos(json, shortsOnly = false) else emptyList()
+    }
+
+    suspend fun fetchYouTubeHistory(): List<YouTubeFeedVideo> = withContext(Dispatchers.IO) {
+        if (!isSignedIn()) return@withContext emptyList()
+        val json = postJson(BROWSE_URL, buildContextBody(mapOf("browseId" to "FEhistory")))
+        if (json != null) extractVideos(json, shortsOnly = false) else emptyList()
     }
 
     suspend fun searchVideos(query: String): List<YouTubeFeedVideo> = withContext(Dispatchers.IO) {
@@ -73,15 +142,23 @@ object YouTubeFeedClient {
         fallback.map { it.copy(isShort = true) }
     }
 
+    private val streamCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
     suspend fun resolvePlayableStreamUrl(watchUrl: String): String? = withContext(Dispatchers.IO) {
-        runCatching {
+        streamCache[watchUrl]?.let { return@withContext it }
+        val resolved = runCatching {
             val req = YoutubeDLRequest(watchUrl).apply {
                 addOption("--no-playlist")
-                addOption("-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]/best")
+                addOption("-f", "18/best[height<=480][ext=mp4]/best[ext=mp4]/best")
+                addOption("--extractor-args", "youtube:player_client=android_vr,android")
             }
             val info = YoutubeDL.getInstance().getInfo(req)
             info.url
         }.getOrNull()
+        if (!resolved.isNullOrBlank()) {
+            streamCache[watchUrl] = resolved
+        }
+        resolved
     }
 
     private fun extractVideos(root: JSONObject, shortsOnly: Boolean): List<YouTubeFeedVideo> {

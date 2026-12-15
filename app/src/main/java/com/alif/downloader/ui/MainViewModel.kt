@@ -35,11 +35,17 @@ data class MainUiState(
     val showSplash: Boolean = true,
     val isDarkTheme: Boolean = false,
     val quickSearchEnabled: Boolean = true,
+    val newVideoAlertsEnabled: Boolean = true,
+    val adBlockerEnabled: Boolean = true,
+    val blockedAdsCount: Int = 0,
     val urlInput: String = "",
     val musicSearchInput: String = "",
     val browserUrl: String = "https://m.youtube.com",
     val activeTab: Int = 0, // 0=Home, 1=Music, 2=Shorts, 3=My Files, 4=Me
     val showBrowserModal: Boolean = false,
+    val showSignInModal: Boolean = false,
+    val isYouTubeSignedIn: Boolean = false,
+    val youtubeHistory: List<YouTubeFeedVideo> = emptyList(),
     val showFormatSheet: Boolean = false,
     val sheetUrl: String = "",
     val sheetSeedVideo: YouTubeFeedVideo? = null,
@@ -102,7 +108,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        val prefs = getApplication<Application>().getSharedPreferences(
+            com.alif.downloader.worker.SubscriptionNotifierWorker.PREFS_NAME,
+            android.content.Context.MODE_PRIVATE
+        )
+        _uiState.update {
+            it.copy(
+                isYouTubeSignedIn = YouTubeFeedClient.isSignedIn(),
+                newVideoAlertsEnabled = prefs.getBoolean(
+                    com.alif.downloader.worker.SubscriptionNotifierWorker.KEY_ALERTS_ENABLED,
+                    true
+                ),
+                adBlockerEnabled = prefs.getBoolean("ad_blocker_enabled", true)
+            )
+        }
         loadHomeFeed(HomeCategory.ALL)
+        if (YouTubeFeedClient.isSignedIn()) loadYouTubeHistory()
         loadMusicFeed()
         loadShortsFeed()
         refreshLocalMedia()
@@ -110,6 +131,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleTheme() {
         _uiState.update { it.copy(isDarkTheme = !it.isDarkTheme) }
+    }
+
+    
+    fun toggleNewVideoAlerts() {
+        val next = !_uiState.value.newVideoAlertsEnabled
+        _uiState.update { it.copy(newVideoAlertsEnabled = next) }
+        val prefs = getApplication<Application>().getSharedPreferences(
+            com.alif.downloader.worker.SubscriptionNotifierWorker.PREFS_NAME,
+            android.content.Context.MODE_PRIVATE
+        )
+        prefs.edit().putBoolean(
+            com.alif.downloader.worker.SubscriptionNotifierWorker.KEY_ALERTS_ENABLED,
+            next
+        ).apply()
+    }
+
+    fun toggleAdBlocker() {
+        val next = !_uiState.value.adBlockerEnabled
+        _uiState.update { it.copy(adBlockerEnabled = next) }
+        val prefs = getApplication<Application>().getSharedPreferences(
+            com.alif.downloader.worker.SubscriptionNotifierWorker.PREFS_NAME,
+            android.content.Context.MODE_PRIVATE
+        )
+        prefs.edit().putBoolean("ad_blocker_enabled", next).apply()
+    }
+
+    fun incrementBlockedAds() {
+        _uiState.update { it.copy(blockedAdsCount = it.blockedAdsCount + 1) }
     }
 
     fun toggleQuickSearch() {
@@ -124,6 +173,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(activeTab = tab) }
         if (tab == 3 || tab == 4) {
             refreshLocalMedia()
+        }
+    }
+
+    
+    fun openSignInModal() {
+        _uiState.update { it.copy(showSignInModal = true) }
+    }
+
+    fun closeSignInModal() {
+        _uiState.update { it.copy(showSignInModal = false) }
+    }
+
+    fun onSignInCompleted() {
+        val signedIn = YouTubeFeedClient.isSignedIn()
+        _uiState.update { it.copy(showSignInModal = false, isYouTubeSignedIn = signedIn) }
+        if (signedIn) {
+            loadHomeFeed(HomeCategory.ALL)
+            loadYouTubeHistory()
+            DownloadRepository.setBanner("YouTube account connected to Home!")
+        }
+    }
+
+    fun signOutYouTube() {
+        YouTubeFeedClient.signOut()
+        _uiState.update { it.copy(isYouTubeSignedIn = false, youtubeHistory = emptyList()) }
+        loadHomeFeed(HomeCategory.ALL)
+        DownloadRepository.setBanner("Signed out of YouTube")
+    }
+
+    fun loadYouTubeHistory() {
+        viewModelScope.launch {
+            val hist = YouTubeFeedClient.fetchYouTubeHistory()
+            _uiState.update { it.copy(youtubeHistory = hist) }
         }
     }
 
@@ -142,7 +224,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun loadHomeFeed(category: HomeCategory) {
         viewModelScope.launch {
             _uiState.update { it.copy(selectedHomeCategory = category, isLoadingHome = true) }
-            val videos = YouTubeFeedClient.fetchHomeFeed(category.query)
+            val videos = if (category == HomeCategory.SUBSCRIPTIONS) {
+                YouTubeFeedClient.fetchSubscriptions()
+            } else {
+                YouTubeFeedClient.fetchHomeFeed(category.query, usePersonalizedHome = (category == HomeCategory.ALL))
+            }
             val shorts = if (_uiState.value.homeShorts.isEmpty()) {
                 YouTubeFeedClient.fetchShorts("#shorts bangla viral")
             } else {

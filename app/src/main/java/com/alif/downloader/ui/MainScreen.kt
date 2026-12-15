@@ -8,6 +8,7 @@ import android.net.Uri
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
@@ -31,6 +32,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,6 +62,7 @@ import com.alif.downloader.data.MediaType
 import com.alif.downloader.data.QualityOption
 import com.alif.downloader.data.UserPlaylist
 import com.alif.downloader.data.YouTubeFeedVideo
+import com.alif.downloader.engine.AdBlocker
 import com.alif.downloader.engine.DownloaderEngine
 import com.alif.downloader.engine.YouTubeFeedClient
 import com.alif.downloader.ui.theme.*
@@ -71,6 +74,14 @@ fun MainScreen(viewModel: MainViewModel) {
 
     if (state.showSplash) {
         SplashScreen()
+        return
+    }
+
+    if (state.showSignInModal) {
+        YouTubeSignInScreen(
+            onBack = { viewModel.closeSignInModal() },
+            onSignedIn = { viewModel.onSignInCompleted() }
+        )
         return
     }
 
@@ -95,7 +106,12 @@ fun MainScreen(viewModel: MainViewModel) {
             isResolving = state.isResolvingStream,
             onBack = { viewModel.closePlayerModal() },
             onDownload = { viewModel.openFormatSheet(state.playingFeedVideo!!.watchUrl, state.playingFeedVideo) },
-            onShare = { viewModel.shareText(state.playingFeedVideo!!.watchUrl) }
+            onShare = { viewModel.shareText(state.playingFeedVideo!!.watchUrl) },
+            onOpenInteractive = {
+                val url = state.playingFeedVideo!!.watchUrl
+                viewModel.closePlayerModal()
+                viewModel.openBrowserModal(url)
+            }
         )
         if (state.showFormatSheet) {
             ModalBottomSheet(
@@ -244,6 +260,7 @@ private fun SplashScreen() {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun NativeHomeTab(state: MainUiState, viewModel: MainViewModel) {
     val context = LocalContext.current
@@ -302,6 +319,9 @@ private fun NativeHomeTab(state: MainUiState, viewModel: MainViewModel) {
                 }
             )
 
+            IconButton(onClick = { viewModel.loadHomeFeed(state.selectedHomeCategory) }) {
+                Icon(Icons.Filled.Refresh, contentDescription = "Refresh Feed", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             IconButton(onClick = { viewModel.openBrowserModal("https://m.youtube.com") }) {
                 Icon(Icons.Filled.Public, contentDescription = "Browser", tint = SnaptubeRed)
             }
@@ -371,6 +391,11 @@ private fun NativeHomeTab(state: MainUiState, viewModel: MainViewModel) {
                 CircularProgressIndicator(color = SnaptubeRed)
             }
         } else {
+            PullToRefreshBox(
+                isRefreshing = state.isLoadingHome,
+                onRefresh = { viewModel.loadHomeFeed(state.selectedHomeCategory) },
+                modifier = Modifier.fillMaxSize()
+            ) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -421,6 +446,7 @@ private fun NativeHomeTab(state: MainUiState, viewModel: MainViewModel) {
                         onDownload = { viewModel.openFormatSheet(video.watchUrl, video) }
                     )
                 }
+            }
             }
         }
     }
@@ -543,6 +569,7 @@ private fun NativeHomeShortCard(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun NativeMusicTab(state: MainUiState, viewModel: MainViewModel) {
     Column(modifier = Modifier.fillMaxSize()) {
@@ -575,6 +602,11 @@ private fun NativeMusicTab(state: MainUiState, viewModel: MainViewModel) {
                 CircularProgressIndicator(color = SnaptubeRed)
             }
         } else {
+            PullToRefreshBox(
+                isRefreshing = state.isLoadingMusic,
+                onRefresh = { viewModel.loadMusicFeed(state.musicSearchInput.ifBlank { null }) },
+                modifier = Modifier.fillMaxSize()
+            ) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -664,6 +696,7 @@ private fun NativeMusicTab(state: MainUiState, viewModel: MainViewModel) {
                     }
                 }
             }
+            }
         }
     }
 }
@@ -691,6 +724,7 @@ private fun NativeShortsTab(state: MainUiState, viewModel: MainViewModel) {
     }
 
     val pagerState = rememberPagerState(pageCount = { state.shortsFeed.size })
+    var isShortBuffering by remember { mutableStateOf(true) }
     val exoPlayer = remember {
         ExoPlayer.Builder(context).build().apply {
             repeatMode = Player.REPEAT_MODE_ONE
@@ -704,12 +738,18 @@ private fun NativeShortsTab(state: MainUiState, viewModel: MainViewModel) {
 
     LaunchedEffect(pagerState.currentPage, state.shortsFeed) {
         val currentShort = state.shortsFeed.getOrNull(pagerState.currentPage) ?: return@LaunchedEffect
+        isShortBuffering = true
         exoPlayer.stop()
         val streamUrl = YouTubeFeedClient.resolvePlayableStreamUrl(currentShort.watchUrl)
         if (streamUrl != null) {
             exoPlayer.setMediaItem(MediaItem.fromUri(streamUrl))
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
+        }
+        isShortBuffering = false
+        // Pre-fetch next Short for smooth swiping
+        state.shortsFeed.getOrNull(pagerState.currentPage + 1)?.let { nextShort ->
+            YouTubeFeedClient.resolvePlayableStreamUrl(nextShort.watchUrl)
         }
     }
 
@@ -752,6 +792,24 @@ private fun NativeShortsTab(state: MainUiState, viewModel: MainViewModel) {
                     )
             )
 
+            if (isCurrent && isShortBuffering) {
+                CircularProgressIndicator(
+                    color = SnaptubeRed,
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            }
+
+            IconButton(
+                onClick = { viewModel.loadShortsFeed() },
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 12.dp, end = 12.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.45f))
+            ) {
+                Icon(Icons.Filled.Refresh, contentDescription = "Refresh Shorts", tint = Color.White)
+            }
+
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -759,6 +817,12 @@ private fun NativeShortsTab(state: MainUiState, viewModel: MainViewModel) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    IconButton(onClick = { viewModel.openBrowserModal(short.watchUrl) }) {
+                        Icon(Icons.Filled.Comment, contentDescription = "Subscribe & Comment", tint = Color.White, modifier = Modifier.size(28.dp))
+                    }
+                    Text("Comment", color = Color.White, fontSize = 11.sp)
+                }
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     IconButton(onClick = { viewModel.shareText(short.watchUrl) }) {
                         Icon(Icons.Filled.Share, contentDescription = "Share", tint = Color.White, modifier = Modifier.size(28.dp))
@@ -794,7 +858,8 @@ private fun NativeVideoPlayerScreen(
     isResolving: Boolean,
     onBack: () -> Unit,
     onDownload: () -> Unit,
-    onShare: () -> Unit
+    onShare: () -> Unit,
+    onOpenInteractive: () -> Unit
 ) {
     val context = LocalContext.current
     BackHandler { onBack() }
@@ -891,6 +956,16 @@ private fun NativeVideoPlayerScreen(
                     Text("Share")
                 }
             }
+
+            OutlinedButton(
+                onClick = onOpenInteractive,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Filled.Comment, contentDescription = null, tint = SnaptubeRed)
+                Spacer(Modifier.width(8.dp))
+                Text("Subscribe, Like & Comment on YouTube", fontWeight = FontWeight.SemiBold)
+            }
         }
     }
 }
@@ -941,6 +1016,32 @@ private fun BrowserOverlayScreen(state: MainUiState, viewModel: MainViewModel) {
                     })
                 )
 
+                if (state.adBlockerEnabled) {
+                    Surface(
+                        color = Color(0xFF16A34A).copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                Icons.Filled.Shield,
+                                contentDescription = "AdGuard Active",
+                                tint = Color(0xFF16A34A),
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                "AdGuard",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF16A34A)
+                            )
+                        }
+                    }
+                }
+
                 IconButton(onClick = { viewModel.closeBrowserModal() }) {
                     Icon(Icons.Filled.Close, contentDescription = "Close")
                 }
@@ -964,6 +1065,18 @@ private fun BrowserOverlayScreen(state: MainUiState, viewModel: MainViewModel) {
                         webChromeClient = WebChromeClient()
                         webViewClient = object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
+                            override fun shouldInterceptRequest(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): WebResourceResponse? {
+                                val reqUrl = request?.url?.toString()
+                                if (state.adBlockerEnabled && AdBlocker.isAdUrl(reqUrl)) {
+                                    viewModel.incrementBlockedAds()
+                                    return AdBlocker.emptyResponse()
+                                }
+                                return super.shouldInterceptRequest(view, request)
+                            }
+
                             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                 isLoading = true
                                 if (url != null) {
@@ -978,6 +1091,9 @@ private fun BrowserOverlayScreen(state: MainUiState, viewModel: MainViewModel) {
                                 if (url != null) {
                                     addressText = url
                                     viewModel.updateBrowserUrl(url)
+                                    if (state.adBlockerEnabled && url.contains("youtube.com", ignoreCase = true)) {
+                                        view?.evaluateJavascript(AdBlocker.youtubeAdSkipJs, null)
+                                    }
                                 }
                                 canGoBack = view?.canGoBack() == true
                             }
@@ -1336,22 +1452,58 @@ private fun AccountMeTab(state: MainUiState, viewModel: MainViewModel) {
         }
 
         item {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Box(
+                Row(
                     modifier = Modifier
-                        .size(62.dp)
-                        .clip(CircleShape)
-                        .background(Brush.linearGradient(listOf(SnaptubeRed, SnaptubeYellow))),
-                    contentAlignment = Alignment.Center
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Text("A", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-                }
-                Column {
-                    Text("Md. Jenadin Jenat Alif", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                    Text("Developer • Alif's Downloader", fontSize = 13.sp, color = SnaptubeRed, fontWeight = FontWeight.Medium)
+                    Box(
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(CircleShape)
+                            .background(if (state.isYouTubeSignedIn) SnaptubeRed else MaterialTheme.colorScheme.surfaceVariant),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AccountCircle,
+                            contentDescription = null,
+                            tint = if (state.isYouTubeSignedIn) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(34.dp)
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (state.isYouTubeSignedIn) "YouTube Connected" else "Sign in to YouTube",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (state.isYouTubeSignedIn) "Home feed & history synced" else "Sync your YouTube Home feed & history",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (state.isYouTubeSignedIn) {
+                        TextButton(onClick = { viewModel.signOutYouTube() }) {
+                            Text("Sign Out", color = SnaptubeRed, fontWeight = FontWeight.Bold)
+                        }
+                    } else {
+                        Button(
+                            onClick = { viewModel.openSignInModal() },
+                            colors = ButtonDefaults.buttonColors(containerColor = SnaptubeRed),
+                            shape = RoundedCornerShape(50),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            Text("Sign In", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        }
+                    }
                 }
             }
         }
@@ -1421,7 +1573,7 @@ private fun AccountMeTab(state: MainUiState, viewModel: MainViewModel) {
                         icon = Icons.Filled.AccountCircle,
                         title = "Sign in to YouTube",
                         onClick = {
-                            viewModel.openBrowserModal("https://accounts.google.com/ServiceLogin?service=youtube&continue=https://m.youtube.com")
+                            viewModel.openSignInModal()
                         }
                     )
                     AccountActionRow(
@@ -1460,6 +1612,31 @@ private fun AccountMeTab(state: MainUiState, viewModel: MainViewModel) {
                     title = "Share",
                     onClick = { viewModel.shareApp() }
                 )
+            }
+        }
+
+        // Developer Information at bottom
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text("Alif's Downloader", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Text(
+                        "Developed by Md. Jenadin Jenat Alif",
+                        fontSize = 12.sp,
+                        color = SnaptubeRed,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
         }
     }
@@ -1514,6 +1691,29 @@ private fun AccountMeTab(state: MainUiState, viewModel: MainViewModel) {
                     ) {
                         Text("Quick Search")
                         Switch(checked = state.quickSearchEnabled, onCheckedChange = { viewModel.toggleQuickSearch() })
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("New Video Alerts")
+                        Switch(checked = state.newVideoAlertsEnabled, onCheckedChange = { viewModel.toggleNewVideoAlerts() })
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("AdGuard / YouTube Ad Blocker")
+                            Text(
+                                "Ad-free playback (${state.blockedAdsCount} web ads blocked)",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(checked = state.adBlockerEnabled, onCheckedChange = { viewModel.toggleAdBlocker() })
                     }
                     HorizontalDivider()
                     Text("Alif's Downloader v1.0", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1732,6 +1932,75 @@ private fun DownloadItemCard(
                 )
             }
         }
+    }
+}
+
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun YouTubeSignInScreen(
+    onBack: () -> Unit,
+    onSignedIn: () -> Unit
+) {
+    var isLoading by remember { mutableStateOf(true) }
+    var triggered by remember { mutableStateOf(false) }
+
+    BackHandler { onBack() }
+
+    Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surface)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                }
+                Text("Sign in to YouTube", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            }
+            TextButton(onClick = onSignedIn) {
+                Text("Done", color = SnaptubeRed, fontWeight = FontWeight.Bold)
+            }
+        }
+
+        if (isLoading) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(2.dp), color = SnaptubeRed)
+        }
+
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.javaScriptCanOpenWindowsAutomatically = true
+                    settings.userAgentString = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                    CookieManager.getInstance().setAcceptCookie(true)
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                    webChromeClient = WebChromeClient()
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
+                        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                            isLoading = true
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            isLoading = false
+                            CookieManager.getInstance().flush()
+                            if (!triggered && url != null && url.contains("youtube.com") && YouTubeFeedClient.isSignedIn()) {
+                                triggered = true
+                                onSignedIn()
+                            }
+                        }
+                    }
+                    loadUrl("https://accounts.google.com/ServiceLogin?service=youtube&continue=https://m.youtube.com")
+                }
+            }
+        )
     }
 }
 

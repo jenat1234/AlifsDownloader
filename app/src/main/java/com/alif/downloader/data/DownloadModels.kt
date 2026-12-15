@@ -35,6 +35,7 @@ enum class FileFilter(val label: String) {
 
 enum class HomeCategory(val label: String, val query: String) {
     ALL("All", "trending bangla music video 2026"),
+    SUBSCRIPTIONS("Subscriptions", "subscribed channels"),
     MUSIC("Music", "bangla song mix tahsan warfaze artcell"),
     MIXES("Mixes", "best acoustic rock music mix"),
     TRENDING("Trending", "trending bangladesh youtube"),

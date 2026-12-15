@@ -1,6 +1,7 @@
 package com.alif.downloader
 
 import android.app.Application
+import com.alif.downloader.worker.SubscriptionNotifierWorker
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.CoroutineScope
@@ -21,6 +22,7 @@ class AlifDownloaderApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        SubscriptionNotifierWorker.schedule(this)
         appScope.launch {
             try {
                 YoutubeDL.getInstance().init(this@AlifDownloaderApp)
