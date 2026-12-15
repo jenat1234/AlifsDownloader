@@ -53,16 +53,7 @@ class DownloadService : Service() {
         activeJobs.incrementAndGet()
         serviceScope.launch {
             try {
-                if (!waitForEngine()) {
-                    val err = (application as AlifDownloaderApp).initError ?: "Engine failed to initialize"
-                    DownloadRepository.updateItem(jobId) {
-                        it.copy(status = DownloadStatus.FAILED, statusText = "Failed", errorMessage = err)
-                    }
-                    showResultNotification("Download failed", err, jobId.hashCode())
-                    return@launch
-                }
-
-                val result = DownloaderEngine.download(
+                val result = DownloaderEngine.downloadMedia(
                     context = applicationContext,
                     url = url,
                     quality = quality,
@@ -108,16 +99,6 @@ class DownloadService : Service() {
         }
 
         return START_NOT_STICKY
-    }
-
-    private suspend fun waitForEngine(): Boolean {
-        val app = application as AlifDownloaderApp
-        repeat(40) {
-            if (app.isEngineReady) return true
-            if (app.initError != null) return false
-            delay(250)
-        }
-        return app.isEngineReady
     }
 
     private fun buildProgressNotification(title: String, status: String, pct: Int): Notification {

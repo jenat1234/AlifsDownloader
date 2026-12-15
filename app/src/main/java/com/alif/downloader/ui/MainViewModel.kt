@@ -624,27 +624,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(selectedQuality = option) }
     }
 
-    private suspend fun waitForEngine(): Boolean {
-        val app = getApplication<AlifDownloaderApp>()
-        repeat(40) {
-            if (app.isEngineReady) return true
-            if (app.initError != null) return false
-            delay(250)
-        }
-        return app.isEngineReady
-    }
-
     fun fetchPreview(targetUrl: String = _uiState.value.sheetUrl.ifBlank { _uiState.value.urlInput }) {
         val url = targetUrl.trim()
         if (url.isBlank()) return
         viewModelScope.launch {
             _uiState.update { it.copy(isFetchingPreview = true, previewError = null, preview = null) }
-            if (!waitForEngine()) {
-                _uiState.update {
-                    it.copy(isFetchingPreview = false, previewError = "Engine is initializing...")
-                }
-                return@launch
-            }
             try {
                 val info = DownloaderEngine.fetchPreview(url)
                 _uiState.update { it.copy(isFetchingPreview = false, preview = info) }
@@ -703,12 +687,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateEngine() {
         viewModelScope.launch {
             _uiState.update { it.copy(isUpdatingEngine = true) }
-            DownloadRepository.setBanner("Updating yt-dlp engine...")
-            if (!waitForEngine()) {
-                _uiState.update { it.copy(isUpdatingEngine = false) }
-                DownloadRepository.setBanner("Engine not ready yet.")
-                return@launch
-            }
             try {
                 val msg = DownloaderEngine.updateEngine(getApplication())
                 _uiState.update { it.copy(isUpdatingEngine = false) }
