@@ -27,6 +27,12 @@ enum class QualityOption(
     }
 }
 
+enum class FileFilter(val label: String) {
+    ALL("All"),
+    VIDEO("Video"),
+    MUSIC("Music")
+}
+
 data class VideoPreview(
     val url: String,
     val title: String,
@@ -55,4 +61,22 @@ data class DownloadItem(
     val filePath: String? = null,
     val fileSizeBytes: Long = 0L,
     val errorMessage: String? = null
+)
+
+data class LocalMediaItem(
+    val id: Long,
+    val title: String,
+    val uri: Uri,
+    val isAudio: Boolean,
+    val sizeBytes: Long,
+    val format: String,
+    val dateLabel: String,
+    val dateAddedSec: Long,
+    val albumArtUri: Uri? = null
+)
+
+data class UserPlaylist(
+    val id: String,
+    val name: String,
+    val itemUris: List<String> = emptyList()
 )

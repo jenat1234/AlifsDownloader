@@ -2,6 +2,7 @@ package com.alif.downloader.ui
 
 import android.app.Application
 import android.content.Intent
+import android.net.Uri
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -9,10 +10,14 @@ import com.alif.downloader.AlifDownloaderApp
 import com.alif.downloader.data.DownloadItem
 import com.alif.downloader.data.DownloadRepository
 import com.alif.downloader.data.DownloadStatus
+import com.alif.downloader.data.FileFilter
+import com.alif.downloader.data.LocalMediaItem
 import com.alif.downloader.data.MediaType
 import com.alif.downloader.data.QualityOption
+import com.alif.downloader.data.UserPlaylist
 import com.alif.downloader.data.VideoPreview
 import com.alif.downloader.engine.DownloaderEngine
+import com.alif.downloader.engine.MediaLibraryScanner
 import com.alif.downloader.service.DownloadService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,6 +29,7 @@ import kotlinx.coroutines.launch
 import java.util.UUID
 
 data class MainUiState(
+    val isDarkTheme: Boolean = false,
     val urlInput: String = "",
     val browserUrl: String = "https://m.youtube.com",
     val activeTab: Int = 0,
@@ -35,6 +41,11 @@ data class MainUiState(
     val preview: VideoPreview? = null,
     val previewError: String? = null,
     val downloads: List<DownloadItem> = emptyList(),
+    val localMedia: List<LocalMediaItem> = emptyList(),
+    val fileFilter: FileFilter = FileFilter.ALL,
+    val fileSearchQuery: String = "",
+    val playlists: List<UserPlaylist> = emptyList(),
+    val history: List<LocalMediaItem> = emptyList(),
     val statusBanner: String? = null,
     val isUpdatingEngine: Boolean = false
 )
@@ -48,13 +59,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             combine(DownloadRepository.downloads, DownloadRepository.statusBanner) { list, banner ->
                 Pair(list, banner)
             }.collect { (list, banner) ->
+                val prevCompleted = _uiState.value.downloads.count { it.status == DownloadStatus.COMPLETED }
+                val newCompleted = list.count { it.status == DownloadStatus.COMPLETED }
                 _uiState.update { it.copy(downloads = list, statusBanner = banner) }
+                if (newCompleted > prevCompleted) {
+                    refreshLocalMedia()
+                }
             }
         }
+        refreshLocalMedia()
+    }
+
+    fun toggleTheme() {
+        _uiState.update { it.copy(isDarkTheme = !it.isDarkTheme) }
     }
 
     fun setActiveTab(tab: Int) {
         _uiState.update { it.copy(activeTab = tab) }
+        if (tab == 2 || tab == 3) {
+            refreshLocalMedia()
+        }
+    }
+
+    fun refreshLocalMedia() {
+        viewModelScope.launch {
+            val scanned = MediaLibraryScanner.scanDeviceMedia(getApplication())
+            _uiState.update { state ->
+                val updatedHistory = if (state.history.isEmpty()) scanned.take(8) else state.history
+                state.copy(localMedia = scanned, history = updatedHistory)
+            }
+        }
+    }
+
+    fun setFileFilter(filter: FileFilter) {
+        _uiState.update { it.copy(fileFilter = filter) }
+    }
+
+    fun setFileSearchQuery(query: String) {
+        _uiState.update { it.copy(fileSearchQuery = query) }
+    }
+
+    fun createPlaylist(name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isBlank()) return
+        val newPl = UserPlaylist(id = UUID.randomUUID().toString().take(8), name = trimmed)
+        _uiState.update { it.copy(playlists = listOf(newPl) + it.playlists) }
+        DownloadRepository.setBanner("Playlist '$trimmed' created")
+    }
+
+    fun addItemToPlaylist(playlistId: String, item: LocalMediaItem) {
+        val uriStr = item.uri.toString()
+        _uiState.update { state ->
+            state.copy(
+                playlists = state.playlists.map { pl ->
+                    if (pl.id == playlistId && uriStr !in pl.itemUris) {
+                        pl.copy(itemUris = pl.itemUris + uriStr)
+                    } else pl
+                }
+            )
+        }
+        DownloadRepository.setBanner("Added to playlist")
     }
 
     fun openInBrowser(url: String) {
@@ -98,10 +162,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectQuality(option: QualityOption) {
         _uiState.update { it.copy(selectedQuality = option) }
-    }
-
-    fun clearBanner() {
-        DownloadRepository.setBanner(null)
     }
 
     private suspend fun waitForEngine(): Boolean {
@@ -198,9 +258,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun openDownloadedItem(item: DownloadItem) {
-        val uri = item.contentUri ?: return
-        val mime = if (item.isAudio) "audio/*" else "video/*"
+    fun openUri(uri: Uri, isAudio: Boolean, historyItem: LocalMediaItem? = null) {
+        if (historyItem != null) {
+            _uiState.update { state ->
+                val filtered = state.history.filterNot { it.id == historyItem.id }
+                state.copy(history = listOf(historyItem) + filtered)
+            }
+        }
+        val mime = if (isAudio) "audio/*" else "video/*"
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mime)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -208,7 +273,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         try {
             getApplication<Application>().startActivity(intent)
         } catch (_: Exception) {
-            DownloadRepository.setBanner("Saved at: ${item.filePath ?: "Movies/AlifsDownloader"}")
+            DownloadRepository.setBanner("No player app found for this file.")
         }
+    }
+
+    fun shareMedia(item: LocalMediaItem) {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = if (item.isAudio) "audio/*" else "video/*"
+            putExtra(Intent.EXTRA_STREAM, item.uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val chooser = Intent.createChooser(intent, "Share ${item.title}").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { getApplication<Application>().startActivity(chooser) }
+    }
+
+    fun shareApp() {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(
+                Intent.EXTRA_TEXT,
+                "Check out Alif's Downloader — developed by Md. Jenadin Jenat Alif!"
+            )
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val chooser = Intent.createChooser(intent, "Share Alif's Downloader").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { getApplication<Application>().startActivity(chooser) }
     }
 }
