@@ -80,13 +80,20 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleShareIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
-            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
-            val urlRegex = Regex("""https?://\S+""")
-            val extractedUrl = urlRegex.find(sharedText)?.value ?: sharedText.trim()
-            if (extractedUrl.isNotBlank()) {
-                viewModel.setUrl(extractedUrl, autoOpenSheet = true)
+        if (intent == null) return
+        val urlRegex = Regex("""https?://\S+""")
+        val rawText = when (intent.action) {
+            Intent.ACTION_SEND -> {
+                intent.getStringExtra(Intent.EXTRA_TEXT)
+                    ?: intent.clipData?.getItemAt(0)?.text?.toString()
+                    ?: ""
             }
+            Intent.ACTION_VIEW -> intent.dataString.orEmpty()
+            else -> ""
+        }
+        val extractedUrl = urlRegex.find(rawText)?.value?.trimEnd(',', '.', ')', ']') ?: rawText.trim()
+        if (extractedUrl.startsWith("http", ignoreCase = true)) {
+            viewModel.setUrl(extractedUrl, autoOpenSheet = true)
         }
     }
 }

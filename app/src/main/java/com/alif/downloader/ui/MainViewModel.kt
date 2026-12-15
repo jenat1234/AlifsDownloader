@@ -17,7 +17,9 @@ import com.alif.downloader.data.MediaType
 import com.alif.downloader.data.QualityOption
 import com.alif.downloader.data.UserPlaylist
 import com.alif.downloader.data.VideoPreview
+import com.alif.downloader.data.YouTubeCommentItem
 import com.alif.downloader.data.YouTubeFeedVideo
+import com.alif.downloader.data.YouTubeWatchDetails
 import com.alif.downloader.engine.DownloaderEngine
 import com.alif.downloader.engine.MediaLibraryScanner
 import com.alif.downloader.engine.YouTubeFeedClient
@@ -66,10 +68,20 @@ data class MainUiState(
     val isLoadingShorts: Boolean = false,
     val shortsFeed: List<YouTubeFeedVideo> = emptyList(),
 
-    // Native In-App Player
+    // Native In-App Player & Watch Page
     val playingFeedVideo: YouTubeFeedVideo? = null,
     val playingStreamUrl: String? = null,
     val isResolvingStream: Boolean = false,
+    val isPlayerMinimized: Boolean = false,
+    val watchDetails: YouTubeWatchDetails? = null,
+    val isLoadingWatchDetails: Boolean = false,
+    val watchComments: List<YouTubeCommentItem> = emptyList(),
+    val isLoadingComments: Boolean = false,
+    val commentsContinuation: String? = null,
+    val createCommentParams: String? = null,
+    val topSortContinuation: String? = null,
+    val newestSortContinuation: String? = null,
+    val isPostingComment: Boolean = false,
 
     // Clipboard banner
     val clipboardUrl: String? = null,
@@ -294,8 +306,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     playingFeedVideo = video,
                     playingStreamUrl = null,
-                    isResolvingStream = true
+                    isResolvingStream = true,
+                    isPlayerMinimized = false,
+                    watchDetails = null,
+                    isLoadingWatchDetails = true,
+                    watchComments = emptyList(),
+                    commentsContinuation = null,
+                    createCommentParams = null,
+                    topSortContinuation = null,
+                    newestSortContinuation = null
                 )
+            }
+            launch {
+                val details = YouTubeFeedClient.fetchWatchDetails(video.videoId)
+                _uiState.update {
+                    it.copy(
+                        watchDetails = details,
+                        isLoadingWatchDetails = false,
+                        commentsContinuation = details?.commentsContinuation
+                    )
+                }
+                val cont = details?.commentsContinuation
+                if (!cont.isNullOrBlank()) {
+                    loadWatchComments(cont, reset = true)
+                }
             }
             val stream = YouTubeFeedClient.resolvePlayableStreamUrl(video.watchUrl)
             _uiState.update {
@@ -307,8 +341,142 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun minimizePlayer() {
+        _uiState.update { it.copy(isPlayerMinimized = true) }
+    }
+
+    fun expandPlayer() {
+        _uiState.update { it.copy(isPlayerMinimized = false) }
+    }
+
     fun closePlayerModal() {
-        _uiState.update { it.copy(playingFeedVideo = null, playingStreamUrl = null, isResolvingStream = false) }
+        _uiState.update {
+            it.copy(
+                playingFeedVideo = null,
+                playingStreamUrl = null,
+                isResolvingStream = false,
+                isPlayerMinimized = false,
+                watchDetails = null,
+                watchComments = emptyList()
+            )
+        }
+    }
+
+    fun toggleLike() {
+        if (!YouTubeFeedClient.isSignedIn()) {
+            openSignInModal()
+            return
+        }
+        val details = _uiState.value.watchDetails ?: return
+        val nextLiked = !details.isLiked
+        _uiState.update {
+            it.copy(
+                watchDetails = details.copy(
+                    isLiked = nextLiked,
+                    isDisliked = if (nextLiked) false else details.isDisliked
+                )
+            )
+        }
+        viewModelScope.launch {
+            YouTubeFeedClient.setLikeState(details.videoId, if (nextLiked) "like" else "removelike")
+        }
+    }
+
+    fun toggleDislike() {
+        if (!YouTubeFeedClient.isSignedIn()) {
+            openSignInModal()
+            return
+        }
+        val details = _uiState.value.watchDetails ?: return
+        val nextDisliked = !details.isDisliked
+        _uiState.update {
+            it.copy(
+                watchDetails = details.copy(
+                    isDisliked = nextDisliked,
+                    isLiked = if (nextDisliked) false else details.isLiked
+                )
+            )
+        }
+        viewModelScope.launch {
+            YouTubeFeedClient.setLikeState(details.videoId, if (nextDisliked) "dislike" else "removelike")
+        }
+    }
+
+    fun toggleSubscribe() {
+        if (!YouTubeFeedClient.isSignedIn()) {
+            openSignInModal()
+            return
+        }
+        val details = _uiState.value.watchDetails ?: return
+        if (details.channelId.isBlank()) {
+            openBrowserModal("https://m.youtube.com/watch?v=${details.videoId}")
+            return
+        }
+        val nextSub = !details.isSubscribed
+        _uiState.update { it.copy(watchDetails = details.copy(isSubscribed = nextSub)) }
+        viewModelScope.launch {
+            YouTubeFeedClient.setSubscribeState(details.channelId, nextSub)
+        }
+    }
+
+    fun loadWatchComments(continuation: String? = _uiState.value.commentsContinuation, reset: Boolean = false) {
+        if (continuation.isNullOrBlank() || _uiState.value.isLoadingComments) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingComments = true) }
+            val page = YouTubeFeedClient.fetchComments(continuation)
+            _uiState.update { state ->
+                val merged = if (reset) page.comments else state.watchComments + page.comments
+                state.copy(
+                    watchComments = merged,
+                    isLoadingComments = false,
+                    commentsContinuation = page.nextContinuation,
+                    createCommentParams = page.createCommentParams ?: state.createCommentParams,
+                    topSortContinuation = page.topSortContinuation ?: state.topSortContinuation,
+                    newestSortContinuation = page.newestSortContinuation ?: state.newestSortContinuation
+                )
+            }
+        }
+    }
+
+    fun postWatchComment(commentText: String, onDone: (Boolean) -> Unit = {}) {
+        val trimmed = commentText.trim()
+        if (trimmed.isBlank()) return
+        if (!YouTubeFeedClient.isSignedIn()) {
+            openSignInModal()
+            onDone(false)
+            return
+        }
+        val params = _uiState.value.createCommentParams
+        if (params.isNullOrBlank()) {
+            val vid = _uiState.value.playingFeedVideo?.videoId
+            if (!vid.isNullOrBlank()) openBrowserModal("https://m.youtube.com/watch?v=$vid")
+            onDone(false)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isPostingComment = true) }
+            val ok = YouTubeFeedClient.postComment(params, trimmed)
+            if (ok) {
+                val newItem = YouTubeCommentItem(
+                    id = "local_${System.currentTimeMillis()}",
+                    author = "You",
+                    avatarUrl = "",
+                    publishedTime = "Just now",
+                    text = trimmed,
+                    likesCount = "0",
+                    replyCount = ""
+                )
+                _uiState.update {
+                    it.copy(
+                        watchComments = listOf(newItem) + it.watchComments,
+                        isPostingComment = false
+                    )
+                }
+            } else {
+                _uiState.update { it.copy(isPostingComment = false) }
+            }
+            onDone(ok)
+        }
     }
 
     fun refreshLocalMedia() {
@@ -543,6 +711,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun shareApp() {
-        shareText("Check out Alif's Downloader — developed by Md. Jenadin Jenat Alif!")
+        shareText("Download Alif's Downloader (Ad-free YouTube & Video Downloader) by Md. Jenadin Jenat Alif:\nhttps://github.com/Jenat1234/AlifsDownloader/releases\n\nGitHub Repo: https://github.com/Jenat1234/AlifsDownloader")
     }
 }

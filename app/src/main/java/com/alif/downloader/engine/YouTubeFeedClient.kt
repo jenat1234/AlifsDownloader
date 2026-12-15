@@ -1,7 +1,9 @@
 package com.alif.downloader.engine
 
 import android.webkit.CookieManager
+import com.alif.downloader.data.YouTubeCommentItem
 import com.alif.downloader.data.YouTubeFeedVideo
+import com.alif.downloader.data.YouTubeWatchDetails
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
@@ -17,6 +19,13 @@ object YouTubeFeedClient {
 
     private const val SEARCH_URL = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
     private const val BROWSE_URL = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false"
+    private const val NEXT_URL = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false"
+    private const val LIKE_URL = "https://www.youtube.com/youtubei/v1/like/like?prettyPrint=false"
+    private const val REMOVE_LIKE_URL = "https://www.youtube.com/youtubei/v1/like/removelike?prettyPrint=false"
+    private const val DISLIKE_URL = "https://www.youtube.com/youtubei/v1/like/dislike?prettyPrint=false"
+    private const val SUBSCRIBE_URL = "https://www.youtube.com/youtubei/v1/subscription/subscribe?prettyPrint=false"
+    private const val UNSUBSCRIBE_URL = "https://www.youtube.com/youtubei/v1/subscription/unsubscribe?prettyPrint=false"
+    private const val CREATE_COMMENT_URL = "https://www.youtube.com/youtubei/v1/comment/create_comment?prettyPrint=false" 
     private const val ORIGIN = "https://www.youtube.com"
 
     fun isSignedIn(): Boolean {
@@ -177,6 +186,17 @@ object YouTubeFeedClient {
         if (out.size >= 30) return
         when (node) {
             is JSONObject -> {
+                if (node.has("adSlotRenderer") || node.has("promotedSparklesWebRenderer") || node.has("promotedVideoRenderer")) {
+                    return
+                }
+                if (node.has("compactVideoRenderer")) {
+                    val cvr = node.optJSONObject("compactVideoRenderer")
+                    if (cvr != null) {
+                        parseVideoRenderer(cvr)?.let { v ->
+                            if (!shortsOnly && seen.add(v.videoId)) out.add(v)
+                        }
+                    }
+                }
                 if (node.has("videoRenderer")) {
                     val vr = node.optJSONObject("videoRenderer")
                     if (vr != null) {
@@ -298,5 +318,302 @@ object YouTubeFeedClient {
         val arr = thumbObj?.optJSONArray("thumbnails") ?: return null
         if (arr.length() == 0) return null
         return arr.optJSONObject(arr.length() - 1)?.optString("url")?.takeIf { it.isNotBlank() }
+    }
+
+    suspend fun fetchWatchDetails(videoId: String): YouTubeWatchDetails? = withContext(Dispatchers.IO) {
+        val root = postJson(NEXT_URL, buildContextBody(mapOf("videoId" to videoId))) ?: return@withContext null
+
+        var title = ""
+        var viewsText = ""
+        var publishedTimeText = ""
+        var likesText = ""
+        var isLiked = false
+        var isDisliked = false
+        var channelName = ""
+        var channelHandle = ""
+        var channelId = ""
+        var channelAvatarUrl = ""
+        var subscriberCountText = ""
+        var isSubscribed = false
+        var description = ""
+        var commentCountText = ""
+        var commentsContinuation: String? = null
+        var createCommentParams: String? = null
+
+        fun findFirstObject(node: Any?, key: String): JSONObject? {
+            when (node) {
+                is JSONObject -> {
+                    if (node.has(key)) return node.optJSONObject(key)
+                    val keys = node.keys()
+                    while (keys.hasNext()) {
+                        findFirstObject(node.opt(keys.next()), key)?.let { return it }
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        findFirstObject(node.opt(i), key)?.let { return it }
+                    }
+                }
+            }
+            return null
+        }
+
+        fun findCommentsContinuation(node: Any?): String? {
+            when (node) {
+                is JSONObject -> {
+                    val cont = node.optJSONObject("continuationEndpoint")
+                        ?.optJSONObject("continuationCommand")
+                        ?.optString("token")
+                    if (!cont.isNullOrBlank()) return cont
+                    val keys = node.keys()
+                    while (keys.hasNext()) {
+                        findCommentsContinuation(node.opt(keys.next()))?.let { return it }
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        findCommentsContinuation(node.opt(i))?.let { return it }
+                    }
+                }
+            }
+            return null
+        }
+
+        findFirstObject(root, "videoPrimaryInfoRenderer")?.let { p ->
+            title = readText(p.optJSONObject("title"))
+            val vc = p.optJSONObject("viewCount")?.optJSONObject("videoViewCountRenderer")
+            viewsText = readText(vc?.optJSONObject("shortViewCount"))
+                .ifBlank { readText(vc?.optJSONObject("viewCount")) }
+            publishedTimeText = readText(p.optJSONObject("relativeDateText"))
+                .ifBlank { readText(p.optJSONObject("dateText")) }
+
+            // Like / Dislike status & count
+            val seg = findFirstObject(p, "segmentedLikeDislikeButtonViewModel")
+            if (seg != null) {
+                val likeBtn = findFirstObject(seg.optJSONObject("likeButtonViewModel"), "toggleButtonViewModel")
+                val btnVm = likeBtn?.optJSONObject("defaultButtonViewModel")?.optJSONObject("buttonViewModel")
+                likesText = btnVm?.optString("title").orEmpty()
+                isLiked = likeBtn?.optBoolean("isToggled", false) == true
+                val dislikeBtn = findFirstObject(seg.optJSONObject("dislikeButtonViewModel"), "toggleButtonViewModel")
+                isDisliked = dislikeBtn?.optBoolean("isToggled", false) == true
+            } else {
+                val likeToggle = findFirstObject(p, "toggleButtonRenderer")
+                if (likeToggle != null) {
+                    isLiked = likeToggle.optBoolean("isToggled", false)
+                    likesText = readText(likeToggle.optJSONObject("defaultText"))
+                }
+            }
+        }
+
+        findFirstObject(root, "videoSecondaryInfoRenderer")?.let { s ->
+            val owner = s.optJSONObject("owner")?.optJSONObject("videoOwnerRenderer")
+            if (owner != null) {
+                channelName = readText(owner.optJSONObject("title"))
+                channelId = owner.optJSONObject("navigationEndpoint")
+                    ?.optJSONObject("browseEndpoint")
+                    ?.optString("browseId").orEmpty()
+                channelHandle = owner.optJSONObject("navigationEndpoint")
+                    ?.optJSONObject("browseEndpoint")
+                    ?.optString("canonicalBaseUrl")
+                    ?.removePrefix("/")
+                    ?.takeIf { it.startsWith("@") }.orEmpty()
+                channelAvatarUrl = extractThumb(owner.optJSONObject("thumbnail")).orEmpty()
+                subscriberCountText = readText(owner.optJSONObject("subscriberCountText"))
+            }
+            val subBtn = s.optJSONObject("subscribeButton")?.optJSONObject("subscribeButtonRenderer")
+            if (subBtn != null) {
+                isSubscribed = subBtn.optBoolean("subscribed", false)
+                if (channelId.isBlank()) channelId = subBtn.optString("channelId")
+            }
+            description = s.optJSONObject("attributedDescription")?.optString("content")
+                ?.takeIf { it.isNotBlank() }
+                ?: readText(s.optJSONObject("description"))
+        }
+
+        findFirstObject(root, "commentsEntryPointHeaderRenderer")?.let { ch ->
+            commentCountText = readText(ch.optJSONObject("commentCount"))
+        }
+
+        // Find comments section continuation
+        val panels = root.optJSONArray("engagementPanels")
+        if (panels != null) {
+            for (i in 0 until panels.length()) {
+                val panel = panels.optJSONObject(i)?.optJSONObject("engagementPanelSectionListRenderer") ?: continue
+                if (panel.optString("panelIdentifier").contains("comment", ignoreCase = true)) {
+                    commentsContinuation = findCommentsContinuation(panel)
+                    if (commentsContinuation != null) break
+                }
+            }
+        }
+        if (commentsContinuation == null) {
+            commentsContinuation = findCommentsContinuation(findFirstObject(root, "itemSectionRenderer"))
+        }
+
+        val related = mutableListOf<YouTubeFeedVideo>()
+        val seen = HashSet<String>().apply { add(videoId) }
+        val secondary = root.optJSONObject("contents")
+            ?.optJSONObject("twoColumnWatchNextResults")
+            ?.optJSONObject("secondaryResults")
+        walkJson(secondary ?: root, related, seen, shortsOnly = false)
+
+        YouTubeWatchDetails(
+            videoId = videoId,
+            title = title,
+            channelName = channelName.ifBlank { "YouTube" },
+            channelHandle = channelHandle,
+            channelId = channelId,
+            channelAvatarUrl = channelAvatarUrl,
+            subscriberCountText = subscriberCountText,
+            isSubscribed = isSubscribed,
+            viewsText = viewsText,
+            publishedTimeText = publishedTimeText,
+            likesText = likesText,
+            isLiked = isLiked,
+            isDisliked = isDisliked,
+            description = description,
+            commentCountText = commentCountText,
+            commentsContinuation = commentsContinuation,
+            createCommentParams = createCommentParams,
+            relatedVideos = related.take(15)
+        )
+    }
+
+    data class CommentsPage(
+        val comments: List<YouTubeCommentItem>,
+        val nextContinuation: String?,
+        val createCommentParams: String?,
+        val topSortContinuation: String?,
+        val newestSortContinuation: String?
+    )
+
+    suspend fun fetchComments(continuationToken: String): CommentsPage = withContext(Dispatchers.IO) {
+        val root = postJson(NEXT_URL, buildContextBody(mapOf("continuation" to continuationToken)))
+            ?: return@withContext CommentsPage(emptyList(), null, null, null, null)
+
+        val comments = mutableListOf<YouTubeCommentItem>()
+        val seenIds = HashSet<String>()
+        var nextCont: String? = null
+        var createParams: String? = null
+        var topCont: String? = null
+        var newestCont: String? = null
+
+        fun walkComments(node: Any?) {
+            when (node) {
+                is JSONObject -> {
+                    if (node.has("commentEntityPayload")) {
+                        val ce = node.optJSONObject("commentEntityPayload")
+                        val props = ce?.optJSONObject("properties")
+                        val author = ce?.optJSONObject("author")
+                        val toolbar = ce?.optJSONObject("toolbar")
+                        val cid = props?.optString("commentId").orEmpty()
+                        val text = props?.optJSONObject("content")?.optString("content").orEmpty()
+                        if (cid.isNotBlank() && text.isNotBlank() && seenIds.add(cid)) {
+                            comments.add(
+                                YouTubeCommentItem(
+                                    id = cid,
+                                    author = author?.optString("displayName").orEmpty().ifBlank { "YouTube User" },
+                                    avatarUrl = author?.optString("avatarThumbnailUrl").orEmpty(),
+                                    publishedTime = props?.optString("publishedTime").orEmpty(),
+                                    text = text,
+                                    likesCount = toolbar?.optString("likeCountNotliked").orEmpty(),
+                                    replyCount = toolbar?.optString("replyCount").orEmpty()
+                                )
+                            )
+                        }
+                    }
+                    if (node.has("commentRenderer")) {
+                        val cr = node.optJSONObject("commentRenderer")
+                        val cid = cr?.optString("commentId").orEmpty()
+                        val text = readText(cr?.optJSONObject("contentText"))
+                        if (cid.isNotBlank() && text.isNotBlank() && seenIds.add(cid)) {
+                            comments.add(
+                                YouTubeCommentItem(
+                                    id = cid,
+                                    author = readText(cr?.optJSONObject("authorText")).ifBlank { "YouTube User" },
+                                    avatarUrl = extractThumb(cr?.optJSONObject("authorThumbnail")).orEmpty(),
+                                    publishedTime = readText(cr?.optJSONObject("publishedTimeText")),
+                                    text = text,
+                                    likesCount = readText(cr?.optJSONObject("voteCount")),
+                                    replyCount = cr?.optString("replyCount").orEmpty()
+                                )
+                            )
+                        }
+                    }
+                    if (createParams == null && node.has("createCommentEndpoint")) {
+                        createParams = node.optJSONObject("createCommentEndpoint")?.optString("createCommentParams")
+                            ?.takeIf { it.isNotBlank() }
+                    }
+                    if (node.has("subMenuItems")) {
+                        val items = node.optJSONArray("subMenuItems")
+                        if (items != null) {
+                            for (i in 0 until items.length()) {
+                                val item = items.optJSONObject(i) ?: continue
+                                val title = item.optString("title")
+                                val token = item.optJSONObject("serviceEndpoint")
+                                    ?.optJSONObject("continuationCommand")
+                                    ?.optString("token")
+                                if (!token.isNullOrBlank()) {
+                                    if (title.contains("Top", true)) topCont = token
+                                    if (title.contains("Newest", true)) newestCont = token
+                                }
+                            }
+                        }
+                    }
+                    if (nextCont == null && node.has("continuationItemRenderer")) {
+                        val token = node.optJSONObject("continuationItemRenderer")
+                            ?.optJSONObject("continuationEndpoint")
+                            ?.optJSONObject("continuationCommand")
+                            ?.optString("token")
+                        if (!token.isNullOrBlank() && token != continuationToken) {
+                            nextCont = token
+                        }
+                    }
+                    val keys = node.keys()
+                    while (keys.hasNext()) {
+                        walkComments(node.opt(keys.next()))
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        walkComments(node.opt(i))
+                    }
+                }
+            }
+        }
+
+        walkComments(root)
+        CommentsPage(comments, nextCont, createParams, topCont, newestCont)
+    }
+
+    suspend fun setLikeState(videoId: String, action: String): Boolean = withContext(Dispatchers.IO) {
+        if (!isSignedIn()) return@withContext false
+        val endpoint = when (action) {
+            "like" -> LIKE_URL
+            "dislike" -> DISLIKE_URL
+            else -> REMOVE_LIKE_URL
+        }
+        val target = JSONObject().put("videoId", videoId)
+        postJson(endpoint, buildContextBody(mapOf("target" to target))) != null
+    }
+
+    suspend fun setSubscribeState(channelId: String, subscribe: Boolean): Boolean = withContext(Dispatchers.IO) {
+        if (!isSignedIn() || channelId.isBlank()) return@withContext false
+        val endpoint = if (subscribe) SUBSCRIBE_URL else UNSUBSCRIBE_URL
+        val ids = JSONArray().put(channelId)
+        postJson(endpoint, buildContextBody(mapOf("channelIds" to ids))) != null
+    }
+
+    suspend fun postComment(createCommentParams: String?, commentText: String): Boolean = withContext(Dispatchers.IO) {
+        if (!isSignedIn() || createCommentParams.isNullOrBlank() || commentText.isBlank()) return@withContext false
+        val res = postJson(
+            CREATE_COMMENT_URL,
+            buildContextBody(
+                mapOf(
+                    "createCommentParams" to createCommentParams,
+                    "commentText" to commentText
+                )
+            )
+        )
+        res != null
     }
 }

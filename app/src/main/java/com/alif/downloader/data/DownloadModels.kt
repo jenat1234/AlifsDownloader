@@ -103,3 +103,34 @@ data class UserPlaylist(
     val name: String,
     val itemUris: List<String> = emptyList()
 )
+
+data class YouTubeCommentItem(
+    val id: String,
+    val author: String,
+    val avatarUrl: String,
+    val publishedTime: String,
+    val text: String,
+    val likesCount: String = "",
+    val replyCount: String = ""
+)
+
+data class YouTubeWatchDetails(
+    val videoId: String,
+    val title: String,
+    val channelName: String,
+    val channelHandle: String = "",
+    val channelId: String = "",
+    val channelAvatarUrl: String = "",
+    val subscriberCountText: String = "",
+    val isSubscribed: Boolean = false,
+    val viewsText: String = "",
+    val publishedTimeText: String = "",
+    val likesText: String = "",
+    val isLiked: Boolean = false,
+    val isDisliked: Boolean = false,
+    val description: String = "",
+    val commentCountText: String = "",
+    val commentsContinuation: String? = null,
+    val createCommentParams: String? = null,
+    val relatedVideos: List<YouTubeFeedVideo> = emptyList()
+)

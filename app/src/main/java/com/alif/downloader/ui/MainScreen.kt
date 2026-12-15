@@ -30,6 +30,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -99,17 +102,57 @@ fun MainScreen(viewModel: MainViewModel) {
         return
     }
 
-    if (state.playingFeedVideo != null) {
+    val watchContext = LocalContext.current
+    val sharedWatchPlayer = remember {
+        ExoPlayer.Builder(watchContext).build().apply {
+            playWhenReady = true
+        }
+    }
+    var isWatchPlaying by remember { mutableStateOf(false) }
+
+    DisposableEffect(sharedWatchPlayer) {
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                isWatchPlaying = isPlaying
+            }
+        }
+        sharedWatchPlayer.addListener(listener)
+        onDispose {
+            sharedWatchPlayer.removeListener(listener)
+            sharedWatchPlayer.release()
+        }
+    }
+
+    LaunchedEffect(state.playingStreamUrl) {
+        val url = state.playingStreamUrl
+        if (!url.isNullOrBlank()) {
+            sharedWatchPlayer.setMediaItem(MediaItem.fromUri(url))
+            sharedWatchPlayer.prepare()
+            sharedWatchPlayer.playWhenReady = true
+        }
+    }
+
+    LaunchedEffect(state.playingFeedVideo?.videoId) {
+        if (state.playingFeedVideo == null) {
+            sharedWatchPlayer.stop()
+            sharedWatchPlayer.clearMediaItems()
+        }
+    }
+
+    if (state.playingFeedVideo != null && !state.isPlayerMinimized) {
         NativeVideoPlayerScreen(
             video = state.playingFeedVideo!!,
+            exoPlayer = sharedWatchPlayer,
             streamUrl = state.playingStreamUrl,
             isResolving = state.isResolvingStream,
-            onBack = { viewModel.closePlayerModal() },
+            state = state,
+            viewModel = viewModel,
+            onMinimize = { viewModel.minimizePlayer() },
             onDownload = { viewModel.openFormatSheet(state.playingFeedVideo!!.watchUrl, state.playingFeedVideo) },
             onShare = { viewModel.shareText(state.playingFeedVideo!!.watchUrl) },
             onOpenInteractive = {
                 val url = state.playingFeedVideo!!.watchUrl
-                viewModel.closePlayerModal()
+                viewModel.minimizePlayer()
                 viewModel.openBrowserModal(url)
             }
         )
@@ -128,6 +171,66 @@ fun MainScreen(viewModel: MainViewModel) {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         bottomBar = {
+            Column {
+                val miniVideo = state.playingFeedVideo
+                if (miniVideo != null && state.isPlayerMinimized) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        tonalElevation = 6.dp,
+                        shadowElevation = 6.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { viewModel.expandPlayer() }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            AsyncImage(
+                                model = miniVideo.thumbnailUrl,
+                                contentDescription = miniVideo.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .width(64.dp)
+                                    .height(38.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = state.watchDetails?.title?.ifBlank { miniVideo.title } ?: miniVideo.title,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = state.watchDetails?.channelName?.ifBlank { miniVideo.channel } ?: miniVideo.channel,
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    if (sharedWatchPlayer.isPlaying) sharedWatchPlayer.pause()
+                                    else sharedWatchPlayer.play()
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = if (isWatchPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                    contentDescription = if (isWatchPlaying) "Pause" else "Play"
+                                )
+                            }
+                            IconButton(onClick = { viewModel.closePlayerModal() }) {
+                                Icon(Icons.Filled.Close, contentDescription = "Close mini player")
+                            }
+                        }
+                    }
+                }
             NavigationBar(
                 containerColor = if (state.activeTab == 2) Color(0xFF0B0B0F) else MaterialTheme.colorScheme.background
             ) {
@@ -184,6 +287,7 @@ fun MainScreen(viewModel: MainViewModel) {
                     label = { Text("Me", fontSize = 11.sp) },
                     colors = navColors
                 )
+            }
             }
         }
     ) { innerPadding ->
@@ -850,43 +954,41 @@ private fun NativeShortsTab(state: MainUiState, viewModel: MainViewModel) {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @AndroidOptIn(UnstableApi::class)
 @Composable
 private fun NativeVideoPlayerScreen(
     video: YouTubeFeedVideo,
+    exoPlayer: ExoPlayer,
     streamUrl: String?,
     isResolving: Boolean,
-    onBack: () -> Unit,
+    state: MainUiState,
+    viewModel: MainViewModel,
+    onMinimize: () -> Unit,
     onDownload: () -> Unit,
     onShare: () -> Unit,
     onOpenInteractive: () -> Unit
 ) {
-    val context = LocalContext.current
-    BackHandler { onBack() }
+    BackHandler { onMinimize() }
 
-    val exoPlayer = remember {
-        ExoPlayer.Builder(context).build().apply {
-            playWhenReady = true
-        }
-    }
+    var showDescriptionSheet by remember { mutableStateOf(false) }
+    var showCommentsSheet by remember { mutableStateOf(false) }
+    var commentDraft by remember { mutableStateOf("") }
+    var commentFeedback by remember { mutableStateOf<String?>(null) }
+    var sortByNewest by remember { mutableStateOf(false) }
 
-    DisposableEffect(Unit) {
-        onDispose { exoPlayer.release() }
-    }
-
-    LaunchedEffect(streamUrl) {
-        if (!streamUrl.isNullOrBlank()) {
-            exoPlayer.setMediaItem(MediaItem.fromUri(streamUrl))
-            exoPlayer.prepare()
-            exoPlayer.playWhenReady = true
-        }
-    }
+    val details = state.watchDetails
+    val displayTitle = details?.title?.ifBlank { video.title } ?: video.title
+    val displayChannel = details?.channelName?.ifBlank { video.channel } ?: video.channel
+    val displayViews = details?.viewsText?.ifBlank { video.views } ?: video.views
+    val displayDate = details?.publishedTimeText.orEmpty()
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
+        // 16:9 Ad-free ExoPlayer Header
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -906,7 +1008,7 @@ private fun NativeVideoPlayerScreen(
             } else {
                 AsyncImage(
                     model = video.thumbnailUrl,
-                    contentDescription = video.title,
+                    contentDescription = displayTitle,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
@@ -916,55 +1018,554 @@ private fun NativeVideoPlayerScreen(
             }
 
             IconButton(
-                onClick = onBack,
+                onClick = onMinimize,
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(8.dp)
                     .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.5f))
+                    .background(Color.Black.copy(alpha = 0.55f))
             ) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
+                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Minimize", tint = Color.White)
+            }
+
+            if (state.adBlockerEnabled) {
+                Surface(
+                    color = Color.Black.copy(alpha = 0.6f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(Icons.Filled.Shield, contentDescription = null, tint = Color(0xFF4ADE80), modifier = Modifier.size(13.dp))
+                        Text("Ad-Free", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
             }
         }
 
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(video.title, fontWeight = FontWeight.Bold, fontSize = 17.sp)
-            Text(
-                "${video.channel} • ${video.views.ifBlank { video.duration }}",
-                fontSize = 13.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 24.dp)
+        ) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    // Title & ...more (opens Description Sheet)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showDescriptionSheet = true },
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = displayTitle,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 17.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val metaParts = listOfNotNull(
+                            details?.channelHandle?.takeIf { it.isNotBlank() },
+                            displayViews.takeIf { it.isNotBlank() },
+                            displayDate.takeIf { it.isNotBlank() }
+                        ).joinToString(" • ")
+                        Text(
+                            text = if (metaParts.isNotBlank()) "$metaParts  ...more" else "...more",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(
-                    onClick = onDownload,
-                    colors = ButtonDefaults.buttonColors(containerColor = SnaptubeRed),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(Icons.Filled.Download, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Download", fontWeight = FontWeight.Bold)
-                }
-                OutlinedButton(
-                    onClick = onShare,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(Icons.Filled.Share, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Share")
+                    // Channel Avatar + Name + Subscribe Button
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (!details?.channelAvatarUrl.isNullOrBlank()) {
+                            AsyncImage(
+                                model = details!!.channelAvatarUrl,
+                                contentDescription = displayChannel,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(SnaptubeRed.copy(alpha = 0.15f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = displayChannel.take(1).uppercase(),
+                                    color = SnaptubeRed,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = displayChannel,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (!details?.subscriberCountText.isNullOrBlank()) {
+                                Text(
+                                    text = details!!.subscriberCountText,
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        val isSub = details?.isSubscribed == true
+                        Button(
+                            onClick = { viewModel.toggleSubscribe() },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isSub) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.onBackground,
+                                contentColor = if (isSub) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.background
+                            ),
+                            shape = RoundedCornerShape(50),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
+                        ) {
+                            if (isSub) {
+                                Icon(Icons.Filled.Notifications, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Subscribed", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            } else {
+                                Text("Subscribe", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+
+                    // Muka-style Action Pills Row: Red Download | Like/Dislike | Share | Browser
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        item {
+                            Button(
+                                onClick = onDownload,
+                                colors = ButtonDefaults.buttonColors(containerColor = SnaptubeRed, contentColor = Color.White),
+                                shape = RoundedCornerShape(50),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                            ) {
+                                Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Download", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        item {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                                shape = RoundedCornerShape(50)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier.clickable { viewModel.toggleLike() }
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.ThumbUp,
+                                            contentDescription = "Like",
+                                            tint = if (details?.isLiked == true) SnaptubeRed else MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                        Text(
+                                            text = details?.likesText?.ifBlank { "Like" } ?: "Like",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                    Text("|", color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f))
+                                    Icon(
+                                        Icons.Filled.ThumbDown,
+                                        contentDescription = "Dislike",
+                                        tint = if (details?.isDisliked == true) SnaptubeRed else MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier
+                                            .size(17.dp)
+                                            .clickable { viewModel.toggleDislike() }
+                                    )
+                                }
+                            }
+                        }
+                        item {
+                            FilledTonalButton(
+                                onClick = onShare,
+                                shape = RoundedCornerShape(50),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                            ) {
+                                Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Share", fontSize = 12.sp)
+                            }
+                        }
+                        item {
+                            FilledTonalButton(
+                                onClick = onOpenInteractive,
+                                shape = RoundedCornerShape(50),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                            ) {
+                                Icon(Icons.Filled.Public, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("YouTube Web", fontSize = 12.sp)
+                            }
+                        }
+                    }
+
+                    // Comments Preview Card (opens full Comments Bottom Sheet)
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showCommentsSheet = true }
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Comments ${details?.commentCountText.orEmpty()}".trim(),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                                Icon(
+                                    Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                    contentDescription = "Open comments",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            val firstComment = state.watchComments.firstOrNull()
+                            if (firstComment != null) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (firstComment.avatarUrl.isNotBlank()) {
+                                        AsyncImage(
+                                            model = firstComment.avatarUrl,
+                                            contentDescription = firstComment.author,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .size(24.dp)
+                                                .clip(CircleShape)
+                                        )
+                                    }
+                                    Text(
+                                        text = firstComment.text,
+                                        fontSize = 12.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = if (state.isLoadingComments) "Loading comments..." else "Tap to view or add a comment...",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
-            OutlinedButton(
-                onClick = onOpenInteractive,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth()
+            // Up Next / Related Videos
+            val related = details?.relatedVideos.orEmpty()
+            if (related.isNotEmpty()) {
+                item {
+                    Text(
+                        text = "Up next",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                    )
+                }
+                items(related, key = { "rel_${it.videoId}" }) { relVideo ->
+                    Box(modifier = Modifier.padding(bottom = 12.dp)) {
+                        NativeYouTubeVideoCard(
+                            video = relVideo,
+                            onPlay = { viewModel.playFeedVideo(relVideo) },
+                            onDownload = { viewModel.openFormatSheet(relVideo.watchUrl, relVideo) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // Description Bottom Sheet (matching Muka 00:20)
+    if (showDescriptionSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showDescriptionSheet = false },
+            containerColor = MaterialTheme.colorScheme.surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                Icon(Icons.Filled.Comment, contentDescription = null, tint = SnaptubeRed)
-                Spacer(Modifier.width(8.dp))
-                Text("Subscribe, Like & Comment on YouTube", fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Description", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    IconButton(onClick = { showDescriptionSheet = false }) {
+                        Icon(Icons.Filled.Close, contentDescription = "Close")
+                    }
+                }
+                Text(displayTitle, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(details?.likesText?.ifBlank { "-" } ?: "-", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            Text("Likes", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(displayViews.ifBlank { "-" }, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1)
+                            Text("Views", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(displayDate.ifBlank { "-" }, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
+                            Text("Uploaded", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = details?.description?.ifBlank { "No description available." } ?: "Loading description...",
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+                Spacer(Modifier.height(18.dp))
+            }
+        }
+    }
+
+    // Comments Bottom Sheet (matching Muka 00:25 - 00:31)
+    if (showCommentsSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showCommentsSheet = false },
+            containerColor = MaterialTheme.colorScheme.surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.82f)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Comments", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    IconButton(onClick = { showCommentsSheet = false }) {
+                        Icon(Icons.Filled.Close, contentDescription = "Close")
+                    }
+                }
+
+                // Top / Newest Chips
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = !sortByNewest,
+                        onClick = {
+                            sortByNewest = false
+                            state.topSortContinuation?.let { viewModel.loadWatchComments(it, reset = true) }
+                        },
+                        label = { Text("Top") }
+                    )
+                    FilterChip(
+                        selected = sortByNewest,
+                        onClick = {
+                            sortByNewest = true
+                            state.newestSortContinuation?.let { viewModel.loadWatchComments(it, reset = true) }
+                        },
+                        label = { Text("Newest") }
+                    )
+                }
+
+                HorizontalDivider()
+
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    items(state.watchComments, key = { it.id }) { comment ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            if (comment.avatarUrl.isNotBlank()) {
+                                AsyncImage(
+                                    model = comment.avatarUrl,
+                                    contentDescription = comment.author,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(CircleShape)
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(CircleShape)
+                                        .background(SnaptubeRed.copy(alpha = 0.15f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(comment.author.take(1).uppercase(), color = SnaptubeRed, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "${comment.author} • ${comment.publishedTime}",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(comment.text, fontSize = 13.sp)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    if (comment.likesCount.isNotBlank()) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Icon(Icons.Filled.ThumbUp, contentDescription = null, modifier = Modifier.size(13.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            Text(comment.likesCount, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                    }
+                                    if (comment.replyCount.isNotBlank() && comment.replyCount != "0") {
+                                        Text("${comment.replyCount} replies", fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (state.isLoadingComments) {
+                        item {
+                            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(color = SnaptubeRed, modifier = Modifier.size(26.dp))
+                            }
+                        }
+                    } else if (!state.commentsContinuation.isNullOrBlank()) {
+                        item {
+                            TextButton(
+                                onClick = { viewModel.loadWatchComments() },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Load more comments", color = SnaptubeRed)
+                            }
+                        }
+                    }
+                }
+
+                commentFeedback?.let { msg ->
+                    Text(
+                        text = msg,
+                        color = Color(0xFF16A34A),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                    )
+                }
+
+                HorizontalDivider()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = commentDraft,
+                        onValueChange = { commentDraft = it },
+                        placeholder = { Text("Add a comment...", fontSize = 13.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(24.dp)
+                    )
+                    IconButton(
+                        enabled = commentDraft.isNotBlank() && !state.isPostingComment,
+                        onClick = {
+                            val textToSend = commentDraft
+                            viewModel.postWatchComment(textToSend) { ok ->
+                                if (ok) {
+                                    commentDraft = ""
+                                    commentFeedback = "Comment added"
+                                }
+                            }
+                        }
+                    ) {
+                        if (state.isPostingComment) {
+                            CircularProgressIndicator(modifier = Modifier.size(20.dp), color = SnaptubeRed)
+                        } else {
+                            Icon(
+                                Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "Send comment",
+                                tint = if (commentDraft.isNotBlank()) SnaptubeRed else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
             }
         }
     }
