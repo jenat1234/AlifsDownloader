@@ -33,6 +33,28 @@ enum class FileFilter(val label: String) {
     MUSIC("Music")
 }
 
+enum class HomeCategory(val label: String, val query: String) {
+    ALL("All", "trending bangla music video 2026"),
+    MUSIC("Music", "bangla song mix tahsan warfaze artcell"),
+    MIXES("Mixes", "best acoustic rock music mix"),
+    TRENDING("Trending", "trending bangladesh youtube"),
+    PODCASTS("Podcasts", "bangla podcast interview")
+}
+
+data class YouTubeFeedVideo(
+    val videoId: String,
+    val title: String,
+    val channel: String,
+    val duration: String,
+    val views: String,
+    val thumbnailUrl: String,
+    val isShort: Boolean = false
+) {
+    val watchUrl: String
+        get() = if (isShort) "https://www.youtube.com/shorts/$videoId"
+        else "https://www.youtube.com/watch?v=$videoId"
+}
+
 data class VideoPreview(
     val url: String,
     val title: String,

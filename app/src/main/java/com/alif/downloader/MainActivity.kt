@@ -1,6 +1,8 @@
 package com.alif.downloader
 
 import android.Manifest
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -18,6 +20,7 @@ import com.alif.downloader.ui.theme.AlifsDownloaderTheme
 
 class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
+    private var lastDetectedClip: String? = null
 
     private val permissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -37,9 +40,25 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        checkClipboardForUrl()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleShareIntent(intent)
+    }
+
+    private fun checkClipboardForUrl() {
+        runCatching {
+            val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val text = cb.primaryClip?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
+            if (text.startsWith("http", ignoreCase = true) && text != lastDetectedClip) {
+                lastDetectedClip = text
+                viewModel.setClipboardBanner(text)
+            }
+        }
     }
 
     private fun requestAppPermissions() {

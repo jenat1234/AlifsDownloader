@@ -11,13 +11,16 @@ import com.alif.downloader.data.DownloadItem
 import com.alif.downloader.data.DownloadRepository
 import com.alif.downloader.data.DownloadStatus
 import com.alif.downloader.data.FileFilter
+import com.alif.downloader.data.HomeCategory
 import com.alif.downloader.data.LocalMediaItem
 import com.alif.downloader.data.MediaType
 import com.alif.downloader.data.QualityOption
 import com.alif.downloader.data.UserPlaylist
 import com.alif.downloader.data.VideoPreview
+import com.alif.downloader.data.YouTubeFeedVideo
 import com.alif.downloader.engine.DownloaderEngine
 import com.alif.downloader.engine.MediaLibraryScanner
+import com.alif.downloader.engine.YouTubeFeedClient
 import com.alif.downloader.service.DownloadService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,17 +32,43 @@ import kotlinx.coroutines.launch
 import java.util.UUID
 
 data class MainUiState(
+    val showSplash: Boolean = true,
     val isDarkTheme: Boolean = false,
+    val quickSearchEnabled: Boolean = true,
     val urlInput: String = "",
+    val musicSearchInput: String = "",
     val browserUrl: String = "https://m.youtube.com",
-    val activeTab: Int = 0,
+    val activeTab: Int = 0, // 0=Home, 1=Music, 2=Shorts, 3=My Files, 4=Me
+    val showBrowserModal: Boolean = false,
     val showFormatSheet: Boolean = false,
     val sheetUrl: String = "",
+    val sheetSeedVideo: YouTubeFeedVideo? = null,
     val mediaType: MediaType = MediaType.VIDEO,
     val selectedQuality: QualityOption = QualityOption.VIDEO_720,
     val isFetchingPreview: Boolean = false,
     val preview: VideoPreview? = null,
     val previewError: String? = null,
+
+    // Native YouTube Feeds
+    val selectedHomeCategory: HomeCategory = HomeCategory.ALL,
+    val isLoadingHome: Boolean = false,
+    val homeVideos: List<YouTubeFeedVideo> = emptyList(),
+    val homeShorts: List<YouTubeFeedVideo> = emptyList(),
+    val isLoadingMusic: Boolean = false,
+    val musicVideos: List<YouTubeFeedVideo> = emptyList(),
+    val musicMixes: List<YouTubeFeedVideo> = emptyList(),
+    val isLoadingShorts: Boolean = false,
+    val shortsFeed: List<YouTubeFeedVideo> = emptyList(),
+
+    // Native In-App Player
+    val playingFeedVideo: YouTubeFeedVideo? = null,
+    val playingStreamUrl: String? = null,
+    val isResolvingStream: Boolean = false,
+
+    // Clipboard banner
+    val clipboardUrl: String? = null,
+
+    // My Files & Account
     val downloads: List<DownloadItem> = emptyList(),
     val localMedia: List<LocalMediaItem> = emptyList(),
     val fileFilter: FileFilter = FileFilter.ALL,
@@ -56,6 +85,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
+            delay(1350)
+            _uiState.update { it.copy(showSplash = false) }
+        }
+
+        viewModelScope.launch {
             combine(DownloadRepository.downloads, DownloadRepository.statusBanner) { list, banner ->
                 Pair(list, banner)
             }.collect { (list, banner) ->
@@ -67,6 +101,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+
+        loadHomeFeed(HomeCategory.ALL)
+        loadMusicFeed()
+        loadShortsFeed()
         refreshLocalMedia()
     }
 
@@ -74,11 +112,117 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(isDarkTheme = !it.isDarkTheme) }
     }
 
+    fun toggleQuickSearch() {
+        _uiState.update { it.copy(quickSearchEnabled = !it.quickSearchEnabled) }
+    }
+
+    fun setClipboardBanner(url: String?) {
+        _uiState.update { it.copy(clipboardUrl = url) }
+    }
+
     fun setActiveTab(tab: Int) {
         _uiState.update { it.copy(activeTab = tab) }
-        if (tab == 2 || tab == 3) {
+        if (tab == 3 || tab == 4) {
             refreshLocalMedia()
         }
+    }
+
+    fun openBrowserModal(url: String) {
+        _uiState.update { it.copy(browserUrl = url, showBrowserModal = true) }
+    }
+
+    fun closeBrowserModal() {
+        _uiState.update { it.copy(showBrowserModal = false) }
+    }
+
+    fun updateBrowserUrl(url: String) {
+        _uiState.update { it.copy(browserUrl = url) }
+    }
+
+    fun loadHomeFeed(category: HomeCategory) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(selectedHomeCategory = category, isLoadingHome = true) }
+            val videos = YouTubeFeedClient.fetchHomeFeed(category.query)
+            val shorts = if (_uiState.value.homeShorts.isEmpty()) {
+                YouTubeFeedClient.fetchShorts("#shorts bangla viral")
+            } else {
+                _uiState.value.homeShorts
+            }
+            _uiState.update {
+                it.copy(
+                    isLoadingHome = false,
+                    homeVideos = videos.filterNot { v -> v.isShort },
+                    homeShorts = shorts
+                )
+            }
+        }
+    }
+
+    fun searchHome(query: String) {
+        val q = query.trim()
+        if (q.isBlank()) return
+        if (q.startsWith("http://", true) || q.startsWith("https://", true)) {
+            openFormatSheet(q)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingHome = true) }
+            val results = YouTubeFeedClient.searchVideos(q)
+            _uiState.update {
+                it.copy(
+                    isLoadingHome = false,
+                    homeVideos = results
+                )
+            }
+        }
+    }
+
+    fun loadMusicFeed(customQuery: String? = null) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingMusic = true) }
+            val videoQuery = customQuery?.takeIf { it.isNotBlank() } ?: "bangla official music video 2026"
+            val mixQuery = customQuery?.takeIf { it.isNotBlank() } ?: "warfaze tahsan artcell mix song"
+            val vids = YouTubeFeedClient.searchVideos(videoQuery)
+            val mixes = YouTubeFeedClient.searchVideos(mixQuery)
+            _uiState.update {
+                it.copy(
+                    isLoadingMusic = false,
+                    musicVideos = vids.take(10),
+                    musicMixes = mixes.take(15)
+                )
+            }
+        }
+    }
+
+    fun loadShortsFeed() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingShorts = true) }
+            val shorts = YouTubeFeedClient.fetchShorts("#shorts bangla funny music")
+            _uiState.update { it.copy(isLoadingShorts = false, shortsFeed = shorts) }
+        }
+    }
+
+    fun playFeedVideo(video: YouTubeFeedVideo) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    playingFeedVideo = video,
+                    playingStreamUrl = null,
+                    isResolvingStream = true
+                )
+            }
+            val stream = YouTubeFeedClient.resolvePlayableStreamUrl(video.watchUrl)
+            _uiState.update {
+                it.copy(
+                    playingStreamUrl = stream,
+                    isResolvingStream = false
+                )
+            }
+        }
+    }
+
+    fun closePlayerModal() {
+        _uiState.update { it.copy(playingFeedVideo = null, playingStreamUrl = null, isResolvingStream = false) }
     }
 
     fun refreshLocalMedia() {
@@ -97,6 +241,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setFileSearchQuery(query: String) {
         _uiState.update { it.copy(fileSearchQuery = query) }
+    }
+
+    fun setMusicSearchInput(query: String) {
+        _uiState.update { it.copy(musicSearchInput = query) }
     }
 
     fun createPlaylist(name: String) {
@@ -121,27 +269,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         DownloadRepository.setBanner("Added to playlist")
     }
 
-    fun openInBrowser(url: String) {
-        _uiState.update { it.copy(browserUrl = url, activeTab = 1) }
-    }
-
-    fun updateBrowserUrl(url: String) {
-        _uiState.update { it.copy(browserUrl = url) }
-    }
-
-    fun openFormatSheet(url: String) {
+    fun openFormatSheet(url: String, seedVideo: YouTubeFeedVideo? = null) {
         val cleanUrl = url.trim()
         if (cleanUrl.isBlank()) return
+        val seedPreview = seedVideo?.let {
+            VideoPreview(
+                url = cleanUrl,
+                title = it.title,
+                uploader = it.channel,
+                durationSec = 0,
+                thumbnailUrl = it.thumbnailUrl,
+                platform = "YouTube"
+            )
+        }
         _uiState.update {
             it.copy(
                 showFormatSheet = true,
                 sheetUrl = cleanUrl,
+                sheetSeedVideo = seedVideo,
                 urlInput = cleanUrl,
-                preview = null,
+                preview = seedPreview,
                 previewError = null
             )
         }
-        fetchPreview(cleanUrl)
+        if (seedPreview == null) {
+            fetchPreview(cleanUrl)
+        }
     }
 
     fun closeFormatSheet() {
@@ -208,7 +361,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val jobId = UUID.randomUUID().toString().take(8)
         val platform = DownloaderEngine.detectPlatform(url)
-        val initialTitle = _uiState.value.preview?.title ?: "$platform Media"
+        val initialTitle = _uiState.value.preview?.title
+            ?: _uiState.value.sheetSeedVideo?.title
+            ?: "$platform Media"
 
         val newItem = DownloadItem(
             id = jobId,
@@ -223,7 +378,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         DownloadRepository.addItem(newItem)
         DownloadRepository.setBanner("Downloading ${quality.label} in background...")
-        _uiState.update { it.copy(showFormatSheet = false) }
+        _uiState.update { it.copy(showFormatSheet = false, clipboardUrl = null) }
 
         val serviceIntent = Intent(getApplication(), DownloadService::class.java).apply {
             putExtra(DownloadService.EXTRA_JOB_ID, jobId)
@@ -289,18 +444,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         runCatching { getApplication<Application>().startActivity(chooser) }
     }
 
-    fun shareApp() {
+    fun shareText(text: String) {
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
-            putExtra(
-                Intent.EXTRA_TEXT,
-                "Check out Alif's Downloader — developed by Md. Jenadin Jenat Alif!"
-            )
+            putExtra(Intent.EXTRA_TEXT, text)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        val chooser = Intent.createChooser(intent, "Share Alif's Downloader").apply {
+        val chooser = Intent.createChooser(intent, "Share").apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         runCatching { getApplication<Application>().startActivity(chooser) }
+    }
+
+    fun shareApp() {
+        shareText("Check out Alif's Downloader — developed by Md. Jenadin Jenat Alif!")
     }
 }

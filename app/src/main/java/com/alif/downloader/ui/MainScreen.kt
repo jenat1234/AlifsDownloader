@@ -5,22 +5,23 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
-import android.webkit.CookieManager
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import androidx.annotation.OptIn as AndroidOptIn
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.VerticalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -44,69 +45,107 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.alif.downloader.data.DownloadItem
 import com.alif.downloader.data.DownloadStatus
 import com.alif.downloader.data.FileFilter
+import com.alif.downloader.data.HomeCategory
 import com.alif.downloader.data.LocalMediaItem
 import com.alif.downloader.data.MediaType
 import com.alif.downloader.data.QualityOption
 import com.alif.downloader.data.UserPlaylist
+import com.alif.downloader.data.YouTubeFeedVideo
 import com.alif.downloader.engine.DownloaderEngine
+import com.alif.downloader.engine.YouTubeFeedClient
 import com.alif.downloader.ui.theme.*
-
-data class PlatformShortcut(
-    val name: String,
-    val url: String,
-    val color: Color,
-    val shortLabel: String
-)
-
-private val SNAP_PLATFORMS = listOf(
-    PlatformShortcut("YouTube", "https://m.youtube.com", Color(0xFFFF0000), "YT"),
-    PlatformShortcut("Facebook", "https://m.facebook.com", Color(0xFF1877F2), "FB"),
-    PlatformShortcut("Instagram", "https://www.instagram.com", Color(0xFFE1306C), "IG"),
-    PlatformShortcut("TikTok", "https://www.tiktok.com", Color(0xFF000000), "TT"),
-    PlatformShortcut("Twitter / X", "https://x.com", Color(0xFF1DA1F2), "X"),
-    PlatformShortcut("Reddit", "https://www.reddit.com", Color(0xFFFF4500), "RD"),
-    PlatformShortcut("Dailymotion", "https://www.dailymotion.com", Color(0xFF0066DC), "DM"),
-    PlatformShortcut("Vimeo", "https://vimeo.com", Color(0xFF1AB7EA), "VM")
-)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(viewModel: MainViewModel) {
     val state by viewModel.uiState.collectAsState()
 
+    if (state.showSplash) {
+        SplashScreen()
+        return
+    }
+
+    if (state.showBrowserModal) {
+        BrowserOverlayScreen(state = state, viewModel = viewModel)
+        if (state.showFormatSheet) {
+            ModalBottomSheet(
+                onDismissRequest = { viewModel.closeFormatSheet() },
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.onSurface
+            ) {
+                SnaptubeFormatSheetContent(state = state, viewModel = viewModel)
+            }
+        }
+        return
+    }
+
+    if (state.playingFeedVideo != null) {
+        NativeVideoPlayerScreen(
+            video = state.playingFeedVideo!!,
+            streamUrl = state.playingStreamUrl,
+            isResolving = state.isResolvingStream,
+            onBack = { viewModel.closePlayerModal() },
+            onDownload = { viewModel.openFormatSheet(state.playingFeedVideo!!.watchUrl, state.playingFeedVideo) },
+            onShare = { viewModel.shareText(state.playingFeedVideo!!.watchUrl) }
+        )
+        if (state.showFormatSheet) {
+            ModalBottomSheet(
+                onDismissRequest = { viewModel.closeFormatSheet() },
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.onSurface
+            ) {
+                SnaptubeFormatSheetContent(state = state, viewModel = viewModel)
+            }
+        }
+        return
+    }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         bottomBar = {
-            NavigationBar(containerColor = MaterialTheme.colorScheme.background) {
+            NavigationBar(
+                containerColor = if (state.activeTab == 2) Color(0xFF0B0B0F) else MaterialTheme.colorScheme.background
+            ) {
+                val navColors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = SnaptubeRed,
+                    selectedTextColor = SnaptubeRed,
+                    unselectedIconColor = if (state.activeTab == 2) Color.White.copy(alpha = 0.7f) else MaterialTheme.colorScheme.onSurfaceVariant,
+                    unselectedTextColor = if (state.activeTab == 2) Color.White.copy(alpha = 0.7f) else MaterialTheme.colorScheme.onSurfaceVariant,
+                    indicatorColor = SnaptubeRed.copy(alpha = 0.12f)
+                )
                 NavigationBarItem(
                     selected = state.activeTab == 0,
                     onClick = { viewModel.setActiveTab(0) },
                     icon = { Icon(Icons.Filled.Home, contentDescription = "Home") },
-                    label = { Text("Home") },
-                    colors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = SnaptubeRed,
-                        selectedTextColor = SnaptubeRed,
-                        indicatorColor = SnaptubeRed.copy(alpha = 0.12f)
-                    )
+                    label = { Text("Home", fontSize = 11.sp) },
+                    colors = navColors
                 )
                 NavigationBarItem(
                     selected = state.activeTab == 1,
                     onClick = { viewModel.setActiveTab(1) },
-                    icon = { Icon(Icons.Filled.Public, contentDescription = "Browser") },
-                    label = { Text("Browser") },
-                    colors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = SnaptubeRed,
-                        selectedTextColor = SnaptubeRed,
-                        indicatorColor = SnaptubeRed.copy(alpha = 0.12f)
-                    )
+                    icon = { Icon(Icons.Filled.MusicNote, contentDescription = "Music") },
+                    label = { Text("Music", fontSize = 11.sp) },
+                    colors = navColors
                 )
                 NavigationBarItem(
                     selected = state.activeTab == 2,
                     onClick = { viewModel.setActiveTab(2) },
+                    icon = { Icon(Icons.Filled.PlayCircle, contentDescription = "Shorts") },
+                    label = { Text("Shorts", fontSize = 11.sp) },
+                    colors = navColors
+                )
+                NavigationBarItem(
+                    selected = state.activeTab == 3,
+                    onClick = { viewModel.setActiveTab(3) },
                     icon = {
                         BadgedBox(
                             badge = {
@@ -119,23 +158,15 @@ fun MainScreen(viewModel: MainViewModel) {
                             Icon(Icons.Filled.Download, contentDescription = "My Files")
                         }
                     },
-                    label = { Text("My Files") },
-                    colors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = SnaptubeRed,
-                        selectedTextColor = SnaptubeRed,
-                        indicatorColor = SnaptubeRed.copy(alpha = 0.12f)
-                    )
+                    label = { Text("My Files", fontSize = 11.sp) },
+                    colors = navColors
                 )
                 NavigationBarItem(
-                    selected = state.activeTab == 3,
-                    onClick = { viewModel.setActiveTab(3) },
+                    selected = state.activeTab == 4,
+                    onClick = { viewModel.setActiveTab(4) },
                     icon = { Icon(Icons.Filled.Person, contentDescription = "Me") },
-                    label = { Text("Me") },
-                    colors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = SnaptubeRed,
-                        selectedTextColor = SnaptubeRed,
-                        indicatorColor = SnaptubeRed.copy(alpha = 0.12f)
-                    )
+                    label = { Text("Me", fontSize = 11.sp) },
+                    colors = navColors
                 )
             }
         }
@@ -146,10 +177,11 @@ fun MainScreen(viewModel: MainViewModel) {
                 .padding(innerPadding)
         ) {
             when (state.activeTab) {
-                0 -> SnaptubeHomeTab(state = state, viewModel = viewModel)
-                1 -> SnaptubeBrowserTab(state = state, viewModel = viewModel)
-                2 -> MyFilesTab(state = state, viewModel = viewModel)
-                3 -> AccountMeTab(state = state, viewModel = viewModel)
+                0 -> NativeHomeTab(state = state, viewModel = viewModel)
+                1 -> NativeMusicTab(state = state, viewModel = viewModel)
+                2 -> NativeShortsTab(state = state, viewModel = viewModel)
+                3 -> MyFilesTab(state = state, viewModel = viewModel)
+                4 -> AccountMeTab(state = state, viewModel = viewModel)
             }
         }
     }
@@ -166,203 +198,698 @@ fun MainScreen(viewModel: MainViewModel) {
 }
 
 @Composable
-private fun SnaptubeHomeTab(state: MainUiState, viewModel: MainViewModel) {
+private fun SplashScreen() {
+    var progressTarget by remember { mutableFloatStateOf(0.25f) }
+    val progress by animateFloatAsState(
+        targetValue = progressTarget,
+        animationSpec = tween(durationMillis = 1100),
+        label = "splash"
+    )
+    LaunchedEffect(Unit) { progressTarget = 1f }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.White),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+            modifier = Modifier.padding(horizontal = 40.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(86.dp)
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(Brush.linearGradient(listOf(SnaptubeRed, Color(0xFFFF6B35)))),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Filled.Download, contentDescription = null, tint = Color.White, modifier = Modifier.size(48.dp))
+            }
+            Text("Alif's Downloader", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Color(0xFF111827))
+            Text("Developed by Md. Jenadin Jenat Alif", fontSize = 13.sp, color = SnaptubeRed, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(10.dp))
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier
+                    .fillMaxWidth(0.75f)
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(4.dp)),
+                color = SnaptubeRed,
+                trackColor = Color(0xFFE5E7EB)
+            )
+            Text("Starting up...", fontSize = 12.sp, color = Color(0xFF6B7280))
+        }
+    }
+}
+
+@Composable
+private fun NativeHomeTab(state: MainUiState, viewModel: MainViewModel) {
     val context = LocalContext.current
 
-    fun submitQueryOrUrl() {
-        val raw = state.urlInput.trim()
-        if (raw.isBlank()) return
-        if (raw.startsWith("http://", true) || raw.startsWith("https://", true)) {
-            viewModel.openFormatSheet(raw)
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Muka / Snaptube Top Search & Paste Header
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(SnaptubeRed),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Filled.Download, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+            }
+
+            OutlinedTextField(
+                value = state.urlInput,
+                onValueChange = { viewModel.setUrl(it) },
+                placeholder = { Text("Search or paste link here", fontSize = 13.sp, maxLines = 1) },
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(50),
+                textStyle = LocalTextStyle.current.copy(fontSize = 13.sp),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { viewModel.searchHome(state.urlInput) }),
+                leadingIcon = {
+                    Icon(
+                        Icons.Filled.Search,
+                        contentDescription = "Search",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.clickable { viewModel.searchHome(state.urlInput) }
+                    )
+                },
+                trailingIcon = {
+                    if (state.urlInput.isNotEmpty()) {
+                        IconButton(onClick = { viewModel.setUrl("") }) {
+                            Icon(Icons.Filled.Clear, contentDescription = "Clear", modifier = Modifier.size(18.dp))
+                        }
+                    } else {
+                        IconButton(onClick = {
+                            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            val clip = cb.primaryClip?.getItemAt(0)?.text?.toString().orEmpty().trim()
+                            if (clip.isNotBlank()) viewModel.setUrl(clip, autoOpenSheet = true)
+                        }) {
+                            Icon(Icons.Filled.ContentPaste, contentDescription = "Paste", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            )
+
+            IconButton(onClick = { viewModel.openBrowserModal("https://m.youtube.com") }) {
+                Icon(Icons.Filled.Public, contentDescription = "Browser", tint = SnaptubeRed)
+            }
+        }
+
+        // Clipboard Auto-Detect Pill (like Muka's "pasted from your clipboard")
+        if (state.clipboardUrl != null) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = SnaptubeRed.copy(alpha = 0.1f)),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Filled.ContentPaste, contentDescription = null, tint = SnaptubeRed, modifier = Modifier.size(18.dp))
+                    Text(
+                        text = "Link detected from clipboard",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = { viewModel.openFormatSheet(state.clipboardUrl) }) {
+                        Text("Download", color = SnaptubeRed, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                    IconButton(onClick = { viewModel.setClipboardBanner(null) }, modifier = Modifier.size(24.dp)) {
+                        Icon(Icons.Filled.Close, contentDescription = "Dismiss", modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+        }
+
+        // Category Filter Chips (All, Music, Mixes, Trending, Podcasts)
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(HomeCategory.entries) { cat ->
+                val selected = state.selectedHomeCategory == cat
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(
+                            if (selected) MaterialTheme.colorScheme.onBackground
+                            else MaterialTheme.colorScheme.surface
+                        )
+                        .clickable { viewModel.loadHomeFeed(cat) }
+                        .padding(horizontal = 16.dp, vertical = 7.dp)
+                ) {
+                    Text(
+                        text = cat.label,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (selected) MaterialTheme.colorScheme.background
+                        else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        if (state.isLoadingHome && state.homeVideos.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = SnaptubeRed)
+            }
         } else {
-            val searchUrl = "https://m.youtube.com/results?search_query=${Uri.encode(raw)}"
-            viewModel.openInBrowser(searchUrl)
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                contentPadding = PaddingValues(bottom = 18.dp)
+            ) {
+                // First video card
+                val firstBatch = state.homeVideos.take(2)
+                items(firstBatch, key = { "h1_${it.videoId}" }) { video ->
+                    NativeYouTubeVideoCard(
+                        video = video,
+                        onPlay = { viewModel.playFeedVideo(video) },
+                        onDownload = { viewModel.openFormatSheet(video.watchUrl, video) }
+                    )
+                }
+
+                // Native Shorts Carousel on Home (matching 00:06-00:08 in video)
+                if (state.homeShorts.isNotEmpty()) {
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Shorts",
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 14.dp)
+                            )
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 14.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                items(state.homeShorts, key = { "hs_${it.videoId}" }) { short ->
+                                    NativeHomeShortCard(
+                                        video = short,
+                                        onPlay = { viewModel.setActiveTab(2) },
+                                        onDownload = { viewModel.openFormatSheet(short.watchUrl, short) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Remaining Feed Videos
+                val restBatch = state.homeVideos.drop(2)
+                items(restBatch, key = { "h2_${it.videoId}" }) { video ->
+                    NativeYouTubeVideoCard(
+                        video = video,
+                        onPlay = { viewModel.playFeedVideo(video) },
+                        onDownload = { viewModel.openFormatSheet(video.watchUrl, video) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NativeYouTubeVideoCard(
+    video: YouTubeFeedVideo,
+    onPlay: () -> Unit,
+    onDownload: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onPlay() }
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+        ) {
+            AsyncImage(
+                model = video.thumbnailUrl,
+                contentDescription = video.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(8.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color.Black.copy(alpha = 0.78f))
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                Text(video.duration, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = video.title,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = listOf(video.channel, video.views).filter { it.isNotBlank() }.joinToString(" • "),
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(onClick = onDownload) {
+                Icon(Icons.Filled.Download, contentDescription = "Download", tint = MaterialTheme.colorScheme.onBackground)
+            }
+        }
+    }
+}
+
+@Composable
+private fun NativeHomeShortCard(
+    video: YouTubeFeedVideo,
+    onPlay: () -> Unit,
+    onDownload: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .width(136.dp)
+            .height(216.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFF18181B))
+            .clickable { onPlay() }
+    ) {
+        AsyncImage(
+            model = video.thumbnailUrl,
+            contentDescription = video.title,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.75f))
+                    )
+                )
+        )
+        IconButton(
+            onClick = onDownload,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(4.dp)
+        ) {
+            Icon(Icons.Filled.Download, contentDescription = "Download Short", tint = Color.White)
+        }
+        Text(
+            text = video.title,
+            color = Color.White,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(start = 8.dp, end = 36.dp, bottom = 10.dp)
+        )
+    }
+}
+
+@Composable
+private fun NativeMusicTab(state: MainUiState, viewModel: MainViewModel) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        OutlinedTextField(
+            value = state.musicSearchInput,
+            onValueChange = { viewModel.setMusicSearchInput(it) },
+            placeholder = { Text("Search Music Here", fontSize = 14.sp) },
+            singleLine = true,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            shape = RoundedCornerShape(50),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { viewModel.loadMusicFeed(state.musicSearchInput) }),
+            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+            trailingIcon = {
+                if (state.musicSearchInput.isNotEmpty()) {
+                    IconButton(onClick = {
+                        viewModel.setMusicSearchInput("")
+                        viewModel.loadMusicFeed(null)
+                    }) {
+                        Icon(Icons.Filled.Clear, contentDescription = "Clear")
+                    }
+                }
+            }
+        )
+
+        if (state.isLoadingMusic && state.musicVideos.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = SnaptubeRed)
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                contentPadding = PaddingValues(bottom = 18.dp)
+            ) {
+                item {
+                    Text(
+                        text = "Music videos for you",
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 14.dp)
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        items(state.musicVideos, key = { "mv_${it.videoId}" }) { video ->
+                            Column(
+                                modifier = Modifier
+                                    .width(196.dp)
+                                    .clickable { viewModel.playFeedVideo(video) }
+                            ) {
+                                AsyncImage(
+                                    model = video.thumbnailUrl,
+                                    contentDescription = video.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(112.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(video.title, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(video.channel, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                                    }
+                                    IconButton(onClick = { viewModel.openFormatSheet(video.watchUrl, video) }) {
+                                        Icon(Icons.Filled.Download, contentDescription = "Download", modifier = Modifier.size(20.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    Text(
+                        text = "Song mixes",
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 14.dp)
+                    )
+                }
+
+                items(state.musicMixes, key = { "mix_${it.videoId}" }) { song ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { viewModel.playFeedVideo(song) }
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        AsyncImage(
+                            model = song.thumbnailUrl,
+                            contentDescription = song.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(54.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(song.title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                "${song.channel} • ${song.views.ifBlank { song.duration }}",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(onClick = { viewModel.openFormatSheet(song.watchUrl, song) }) {
+                            Icon(Icons.Filled.Download, contentDescription = "Download Music")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@AndroidOptIn(UnstableApi::class)
+@Composable
+private fun NativeShortsTab(state: MainUiState, viewModel: MainViewModel) {
+    val context = LocalContext.current
+    if (state.isLoadingShorts && state.shortsFeed.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = SnaptubeRed)
+        }
+        return
+    }
+    if (state.shortsFeed.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Could not load Shorts", color = Color.White)
+                Button(onClick = { viewModel.loadShortsFeed() }, colors = ButtonDefaults.buttonColors(containerColor = SnaptubeRed)) {
+                    Text("Retry")
+                }
+            }
+        }
+        return
+    }
+
+    val pagerState = rememberPagerState(pageCount = { state.shortsFeed.size })
+    val exoPlayer = remember {
+        ExoPlayer.Builder(context).build().apply {
+            repeatMode = Player.REPEAT_MODE_ONE
+            playWhenReady = true
         }
     }
 
-    LazyColumn(
+    DisposableEffect(Unit) {
+        onDispose { exoPlayer.release() }
+    }
+
+    LaunchedEffect(pagerState.currentPage, state.shortsFeed) {
+        val currentShort = state.shortsFeed.getOrNull(pagerState.currentPage) ?: return@LaunchedEffect
+        exoPlayer.stop()
+        val streamUrl = YouTubeFeedClient.resolvePlayableStreamUrl(currentShort.watchUrl)
+        if (streamUrl != null) {
+            exoPlayer.setMediaItem(MediaItem.fromUri(streamUrl))
+            exoPlayer.prepare()
+            exoPlayer.playWhenReady = true
+        }
+    }
+
+    VerticalPager(
+        state = pagerState,
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-        contentPadding = PaddingValues(vertical = 14.dp)
-    ) {
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Box(
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Brush.linearGradient(listOf(SnaptubeRed, SnaptubeYellow))),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(Icons.Filled.Download, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
-                    }
-                    Column {
-                        Text("Alif's Downloader", fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                        Text("Developed by Alif", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = SnaptubeRed)
-                    }
-                }
-                IconButton(onClick = { viewModel.updateEngine() }) {
-                    if (state.isUpdatingEngine) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = SnaptubeRed)
-                    } else {
-                        Icon(Icons.Filled.Refresh, contentDescription = "Update Engine", tint = SnaptubeRed)
-                    }
-                }
-            }
-        }
-
-        item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = state.urlInput,
-                        onValueChange = { viewModel.setUrl(it) },
-                        placeholder = { Text("Search YouTube or paste video link...") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { submitQueryOrUrl() }),
-                        leadingIcon = {
-                            Icon(Icons.Filled.Search, contentDescription = null, tint = SnaptubeRed)
-                        },
-                        trailingIcon = {
-                            if (state.urlInput.isNotEmpty()) {
-                                IconButton(onClick = { viewModel.setUrl("") }) {
-                                    Icon(Icons.Filled.Clear, contentDescription = "Clear")
-                                }
-                            }
-                        }
-                    )
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedButton(
-                            onClick = {
-                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                val clipText = clipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty().trim()
-                                if (clipText.isNotBlank()) {
-                                    viewModel.setUrl(clipText, autoOpenSheet = true)
-                                }
-                            },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Icon(Icons.Filled.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Paste Link")
-                        }
-
-                        Button(
-                            onClick = { submitQueryOrUrl() },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = SnaptubeRed)
-                        ) {
-                            Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                if (state.urlInput.trim().startsWith("http", true)) "Download" else "Search",
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        item {
-            Text(
-                "Supported Sites (Tap to Browse & Download)",
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 14.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+            .background(Color.Black)
+    ) { page ->
+        val short = state.shortsFeed[page]
+        val isCurrent = pagerState.currentPage == page
+        Box(modifier = Modifier.fillMaxSize()) {
+            AsyncImage(
+                model = short.thumbnailUrl,
+                contentDescription = short.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
             )
-            Spacer(Modifier.height(10.dp))
+            if (isCurrent) {
+                AndroidView(
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            useController = false
+                            player = exoPlayer
+                        }
+                    },
+                    update = { it.player = exoPlayer },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+
+            // Bottom gradient + metadata + right action bar (matching 00:16)
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(190.dp)
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, Color.Transparent, Color.Black.copy(alpha = 0.78f))
+                        )
+                    )
+            )
+
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 14.dp, bottom = 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(4),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    userScrollEnabled = false
-                ) {
-                    items(SNAP_PLATFORMS) { site ->
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable { viewModel.openInBrowser(site.url) }
-                                .padding(vertical = 6.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(50.dp)
-                                    .clip(CircleShape)
-                                    .background(site.color),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = site.shortLabel,
-                                    color = Color.White,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 15.sp
-                                )
-                            }
-                            Spacer(Modifier.height(6.dp))
-                            Text(site.name, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    IconButton(onClick = { viewModel.shareText(short.watchUrl) }) {
+                        Icon(Icons.Filled.Share, contentDescription = "Share", tint = Color.White, modifier = Modifier.size(28.dp))
                     }
+                    Text("Share", color = Color.White, fontSize = 11.sp)
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    IconButton(onClick = { viewModel.openFormatSheet(short.watchUrl, short) }) {
+                        Icon(Icons.Filled.Download, contentDescription = "Download", tint = SnaptubeYellow, modifier = Modifier.size(30.dp))
+                    }
+                    Text("Download", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 }
             }
-        }
 
-        if (state.statusBanner != null) {
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { viewModel.setActiveTab(2) }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(state.statusBanner, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                        TextButton(onClick = { viewModel.setActiveTab(2) }) {
-                            Text("My Files", color = SnaptubeRed, fontWeight = FontWeight.Bold)
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 16.dp, end = 80.dp, bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text("@${short.channel}", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text(short.title, color = Color.White, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+@AndroidOptIn(UnstableApi::class)
+@Composable
+private fun NativeVideoPlayerScreen(
+    video: YouTubeFeedVideo,
+    streamUrl: String?,
+    isResolving: Boolean,
+    onBack: () -> Unit,
+    onDownload: () -> Unit,
+    onShare: () -> Unit
+) {
+    val context = LocalContext.current
+    BackHandler { onBack() }
+
+    val exoPlayer = remember {
+        ExoPlayer.Builder(context).build().apply {
+            playWhenReady = true
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { exoPlayer.release() }
+    }
+
+    LaunchedEffect(streamUrl) {
+        if (!streamUrl.isNullOrBlank()) {
+            exoPlayer.setMediaItem(MediaItem.fromUri(streamUrl))
+            exoPlayer.prepare()
+            exoPlayer.playWhenReady = true
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .background(Color.Black)
+        ) {
+            if (streamUrl != null) {
+                AndroidView(
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            player = exoPlayer
                         }
-                    }
-                }
-            }
-        }
-
-        if (state.downloads.isNotEmpty()) {
-            item {
-                Text("Active / Recent Downloads", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-            }
-            items(state.downloads.take(3), key = { it.id }) { item ->
-                DownloadItemCard(
-                    item = item,
-                    onOpen = { item.contentUri?.let { viewModel.openUri(it, item.isAudio) } },
-                    onRemove = { viewModel.removeDownloadItem(item.id) }
+                    },
+                    update = { it.player = exoPlayer },
+                    modifier = Modifier.fillMaxSize()
                 )
+            } else {
+                AsyncImage(
+                    model = video.thumbnailUrl,
+                    contentDescription = video.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+                if (isResolving) {
+                    CircularProgressIndicator(color = SnaptubeRed, modifier = Modifier.align(Alignment.Center))
+                }
+            }
+
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.5f))
+            ) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
+            }
+        }
+
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(video.title, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            Text(
+                "${video.channel} • ${video.views.ifBlank { video.duration }}",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Button(
+                    onClick = onDownload,
+                    colors = ButtonDefaults.buttonColors(containerColor = SnaptubeRed),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Filled.Download, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Download", fontWeight = FontWeight.Bold)
+                }
+                OutlinedButton(
+                    onClick = onShare,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Filled.Share, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Share")
+                }
             }
         }
     }
@@ -370,17 +897,17 @@ private fun SnaptubeHomeTab(state: MainUiState, viewModel: MainViewModel) {
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun SnaptubeBrowserTab(state: MainUiState, viewModel: MainViewModel) {
+private fun BrowserOverlayScreen(state: MainUiState, viewModel: MainViewModel) {
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var canGoBack by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(false) }
     var addressText by remember(state.browserUrl) { mutableStateOf(state.browserUrl) }
 
-    BackHandler(enabled = canGoBack) {
-        webViewRef?.goBack()
+    BackHandler {
+        if (canGoBack) webViewRef?.goBack() else viewModel.closeBrowserModal()
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(modifier = Modifier.fillMaxSize()) {
             Row(
                 modifier = Modifier
@@ -393,7 +920,7 @@ private fun SnaptubeBrowserTab(state: MainUiState, viewModel: MainViewModel) {
                 IconButton(
                     onClick = {
                         if (webViewRef?.canGoBack() == true) webViewRef?.goBack()
-                        else viewModel.setActiveTab(0)
+                        else viewModel.closeBrowserModal()
                     }
                 ) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
@@ -414,16 +941,13 @@ private fun SnaptubeBrowserTab(state: MainUiState, viewModel: MainViewModel) {
                     })
                 )
 
-                IconButton(onClick = { webViewRef?.reload() }) {
-                    Icon(Icons.Filled.Refresh, contentDescription = "Reload", tint = SnaptubeRed)
+                IconButton(onClick = { viewModel.closeBrowserModal() }) {
+                    Icon(Icons.Filled.Close, contentDescription = "Close")
                 }
             }
 
             if (isLoading) {
-                LinearProgressIndicator(
-                    modifier = Modifier.fillMaxWidth().height(2.dp),
-                    color = SnaptubeRed
-                )
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(2.dp), color = SnaptubeRed)
             }
 
             AndroidView(
@@ -439,10 +963,7 @@ private fun SnaptubeBrowserTab(state: MainUiState, viewModel: MainViewModel) {
                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                         webChromeClient = WebChromeClient()
                         webViewClient = object : WebViewClient() {
-                            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                                return false
-                            }
-
+                            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
                             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                 isLoading = true
                                 if (url != null) {
@@ -469,10 +990,7 @@ private fun SnaptubeBrowserTab(state: MainUiState, viewModel: MainViewModel) {
         }
 
         ExtendedFloatingActionButton(
-            onClick = {
-                val activeUrl = webViewRef?.url ?: state.browserUrl
-                viewModel.openFormatSheet(activeUrl)
-            },
+            onClick = { viewModel.openFormatSheet(webViewRef?.url ?: state.browserUrl) },
             containerColor = SnaptubeRed,
             contentColor = Color.White,
             shape = CircleShape,
@@ -492,7 +1010,6 @@ private fun MyFilesTab(state: MainUiState, viewModel: MainViewModel) {
     var showSearch by remember { mutableStateOf(false) }
     var showCreatePlaylistDialog by remember { mutableStateOf(false) }
     var playlistNameInput by remember { mutableStateOf("") }
-    var selectedPlaylistForView by remember { mutableStateOf<UserPlaylist?>(null) }
     var addToPlaylistTarget by remember { mutableStateOf<LocalMediaItem?>(null) }
 
     val filteredMedia = remember(state.localMedia, state.fileFilter, state.fileSearchQuery) {
@@ -513,7 +1030,6 @@ private fun MyFilesTab(state: MainUiState, viewModel: MainViewModel) {
             .fillMaxSize()
             .padding(horizontal = 16.dp)
     ) {
-        // Snaptube My Files Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -556,7 +1072,6 @@ private fun MyFilesTab(state: MainUiState, viewModel: MainViewModel) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
             contentPadding = PaddingValues(bottom = 20.dp)
         ) {
-            // Playlists Card (matching screenshot 1)
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -585,7 +1100,6 @@ private fun MyFilesTab(state: MainUiState, viewModel: MainViewModel) {
                 }
             }
 
-            // Filter Pills: All | Video | Music (matching screenshot 1)
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     FileFilter.entries.forEach { filter ->
@@ -612,7 +1126,6 @@ private fun MyFilesTab(state: MainUiState, viewModel: MainViewModel) {
                 }
             }
 
-            // Active / recent in-app downloads
             if (state.downloads.isNotEmpty()) {
                 items(state.downloads, key = { it.id }) { item ->
                     DownloadItemCard(
@@ -623,7 +1136,6 @@ private fun MyFilesTab(state: MainUiState, viewModel: MainViewModel) {
                 }
             }
 
-            // Scanned Device Media (matching screenshot 1!)
             if (filteredMedia.isEmpty()) {
                 item {
                     Box(
@@ -632,10 +1144,7 @@ private fun MyFilesTab(state: MainUiState, viewModel: MainViewModel) {
                             .padding(vertical = 40.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            "No media files found.",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Text("No media files found.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             } else {
@@ -735,10 +1244,8 @@ private fun LocalMediaRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Album art / Vinyl disc thumbnail matching screenshot 1
         Box(
-            modifier = Modifier
-                .size(width = 72.dp, height = 56.dp),
+            modifier = Modifier.size(width = 72.dp, height = 56.dp),
             contentAlignment = Alignment.CenterStart
         ) {
             if (media.isAudio) {
@@ -780,13 +1287,7 @@ private fun LocalMediaRow(
         }
 
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = media.title,
-                fontWeight = FontWeight.Medium,
-                fontSize = 14.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
+            Text(media.title, fontWeight = FontWeight.Medium, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.height(3.dp))
             Text(
                 text = "${if (media.isAudio) "🎵" else "🎬"} ${formatBytes(media.sizeBytes)} | ${media.format} | ${media.dateLabel}",
@@ -800,18 +1301,9 @@ private fun LocalMediaRow(
                 Icon(Icons.Filled.MoreVert, contentDescription = "Options")
             }
             DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-                DropdownMenuItem(
-                    text = { Text("Play") },
-                    onClick = { menuExpanded = false; onPlay() }
-                )
-                DropdownMenuItem(
-                    text = { Text("Add to Playlist") },
-                    onClick = { menuExpanded = false; onAddToPlaylist() }
-                )
-                DropdownMenuItem(
-                    text = { Text("Share") },
-                    onClick = { menuExpanded = false; onShare() }
-                )
+                DropdownMenuItem(text = { Text("Play") }, onClick = { menuExpanded = false; onPlay() })
+                DropdownMenuItem(text = { Text("Add to Playlist") }, onClick = { menuExpanded = false; onAddToPlaylist() })
+                DropdownMenuItem(text = { Text("Share") }, onClick = { menuExpanded = false; onShare() })
             }
         }
     }
@@ -830,7 +1322,6 @@ private fun AccountMeTab(state: MainUiState, viewModel: MainViewModel) {
         verticalArrangement = Arrangement.spacedBy(18.dp),
         contentPadding = PaddingValues(vertical = 14.dp)
     ) {
-        // Account Top Header (matching screenshot 2)
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -844,7 +1335,6 @@ private fun AccountMeTab(state: MainUiState, viewModel: MainViewModel) {
             }
         }
 
-        // Profile Row: Md. Jenadin Jenat Alif
         item {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -866,7 +1356,6 @@ private fun AccountMeTab(state: MainUiState, viewModel: MainViewModel) {
             }
         }
 
-        // History Section (matching screenshot 2)
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -874,7 +1363,7 @@ private fun AccountMeTab(state: MainUiState, viewModel: MainViewModel) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("History", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                IconButton(onClick = { viewModel.setActiveTab(2) }) {
+                IconButton(onClick = { viewModel.setActiveTab(3) }) {
                     Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null)
                 }
             }
@@ -912,58 +1401,13 @@ private fun AccountMeTab(state: MainUiState, viewModel: MainViewModel) {
                                 )
                             }
                             Spacer(Modifier.height(6.dp))
-                            Text(
-                                text = media.title,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Text(media.title, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
             }
         }
 
-        // Playlists Section
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Playlists", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                IconButton(onClick = { viewModel.setActiveTab(2) }) {
-                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null)
-                }
-            }
-            if (state.playlists.isEmpty()) {
-                Text(
-                    "Create playlists in My Files to see them here.",
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            } else {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    items(state.playlists, key = { it.id }) { pl ->
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.width(150.dp)
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Icon(Icons.Filled.QueueMusic, contentDescription = null, tint = SnaptubeRed)
-                                Spacer(Modifier.height(6.dp))
-                                Text(pl.name, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text("${pl.itemUris.size} track(s)", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // YouTube Account Shortcuts
         item {
             Text("YouTube Account", fontSize = 18.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(8.dp))
@@ -977,33 +1421,32 @@ private fun AccountMeTab(state: MainUiState, viewModel: MainViewModel) {
                         icon = Icons.Filled.AccountCircle,
                         title = "Sign in to YouTube",
                         onClick = {
-                            viewModel.openInBrowser("https://accounts.google.com/ServiceLogin?service=youtube&continue=https://m.youtube.com")
+                            viewModel.openBrowserModal("https://accounts.google.com/ServiceLogin?service=youtube&continue=https://m.youtube.com")
                         }
                     )
                     AccountActionRow(
                         icon = Icons.Filled.History,
                         title = "YouTube History",
-                        onClick = { viewModel.openInBrowser("https://m.youtube.com/feed/history") }
+                        onClick = { viewModel.openBrowserModal("https://m.youtube.com/feed/history") }
                     )
                     AccountActionRow(
                         icon = Icons.Filled.PlaylistPlay,
                         title = "YouTube Playlists",
-                        onClick = { viewModel.openInBrowser("https://m.youtube.com/feed/library") }
+                        onClick = { viewModel.openBrowserModal("https://m.youtube.com/feed/library") }
                     )
                     AccountActionRow(
                         icon = Icons.Filled.ThumbUp,
                         title = "Liked Videos",
-                        onClick = { viewModel.openInBrowser("https://m.youtube.com/playlist?list=LL") }
+                        onClick = { viewModel.openBrowserModal("https://m.youtube.com/playlist?list=LL") }
                     )
                 }
             }
         }
 
-        // Account Action Rows (matching screenshot 2)
         item {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 AccountActionRow(
-                    icon = Icons.Filled.PlaylistPlay,
+                    icon = Icons.Filled.PlaylistAdd,
                     title = "Import playlist",
                     onClick = { showImportDialog = true }
                 )
@@ -1011,11 +1454,6 @@ private fun AccountMeTab(state: MainUiState, viewModel: MainViewModel) {
                     icon = Icons.Filled.Refresh,
                     title = if (state.isUpdatingEngine) "Updating yt-dlp..." else "Update yt-dlp Engine",
                     onClick = { viewModel.updateEngine() }
-                )
-                AccountActionRow(
-                    icon = Icons.Filled.DarkMode,
-                    title = if (state.isDarkTheme) "Switch to Light Mode" else "Switch to Dark Mode",
-                    onClick = { viewModel.toggleTheme() }
                 )
                 AccountActionRow(
                     icon = Icons.Filled.Share,
@@ -1041,9 +1479,7 @@ private fun AccountMeTab(state: MainUiState, viewModel: MainViewModel) {
             confirmButton = {
                 TextButton(
                     onClick = {
-                        if (importUrl.isNotBlank()) {
-                            viewModel.openInBrowser(importUrl.trim())
-                        }
+                        if (importUrl.isNotBlank()) viewModel.openBrowserModal(importUrl.trim())
                         importUrl = ""
                         showImportDialog = false
                     }
@@ -1060,9 +1496,9 @@ private fun AccountMeTab(state: MainUiState, viewModel: MainViewModel) {
     if (showSettingsDialog) {
         AlertDialog(
             onDismissRequest = { showSettingsDialog = false },
-            title = { Text("Settings") },
+            title = { Text("Setting") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1071,8 +1507,17 @@ private fun AccountMeTab(state: MainUiState, viewModel: MainViewModel) {
                         Text("Dark Theme")
                         Switch(checked = state.isDarkTheme, onCheckedChange = { viewModel.toggleTheme() })
                     }
-                    Text("App: Alif's Downloader v1.0", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text("Developer: Md. Jenadin Jenat Alif", fontSize = 12.sp, color = SnaptubeRed)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Quick Search")
+                        Switch(checked = state.quickSearchEnabled, onCheckedChange = { viewModel.toggleQuickSearch() })
+                    }
+                    HorizontalDivider()
+                    Text("Alif's Downloader v1.0", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("Developer: Md. Jenadin Jenat Alif", fontSize = 12.sp, color = SnaptubeRed, fontWeight = FontWeight.SemiBold)
                 }
             },
             confirmButton = {
@@ -1131,7 +1576,7 @@ private fun SnaptubeFormatSheetContent(state: MainUiState, viewModel: MainViewMo
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(state.preview.title, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text("${state.preview.platform} • ${formatDuration(state.preview.durationSec)}", fontSize = 12.sp, color = SnaptubeRed)
+                    Text("${state.preview.platform} • ${state.preview.uploader}", fontSize = 12.sp, color = SnaptubeRed)
                 }
             }
         } else {
@@ -1288,13 +1733,6 @@ private fun DownloadItemCard(
             }
         }
     }
-}
-
-private fun formatDuration(seconds: Int): String {
-    if (seconds <= 0) return "Live / Short"
-    val mins = seconds / 60
-    val secs = seconds % 60
-    return "%d:%02d".format(mins, secs)
 }
 
 private fun formatBytes(bytes: Long): String {
