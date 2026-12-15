@@ -14,7 +14,15 @@ import android.provider.MediaStore
 import com.alif.downloader.data.MediaType
 import com.alif.downloader.data.QualityOption
 import com.alif.downloader.data.VideoPreview
+import android.annotation.SuppressLint
+import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
@@ -95,7 +103,7 @@ object DownloaderEngine {
             val isAudio = quality.mediaType == MediaType.AUDIO
 
             val outputFile: File = if (ytId != null) {
-                downloadYouTubeNative(ytId, quality, workDir, onProgress)
+                downloadYouTubeNative(context, ytId, quality, workDir, onProgress)
             } else {
                 downloadGenericSocialNative(url, workDir, onProgress)
             }
@@ -117,27 +125,110 @@ object DownloaderEngine {
         }
     }
 
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun captureStreamsViaHeadlessWebView(context: Context, videoId: String): Pair<String?, String?> {
+        var webView: WebView? = null
+        withContext(Dispatchers.Main) {
+            webView = WebView(context.applicationContext).apply {
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.mediaPlaybackRequiresUserGesture = false
+                settings.userAgentString = CHROME_UA
+                CookieManager.getInstance().setAcceptCookie(true)
+                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                        val reqUrl = request?.url?.toString()
+                        if (AdBlocker.isAdUrl(reqUrl)) return AdBlocker.emptyResponse()
+                        YouTubeFeedClient.capturePlayableUrl(videoId, reqUrl)
+                        return super.shouldInterceptRequest(view, request)
+                    }
+                }
+                loadUrl("https://m.youtube.com/watch?v=$videoId")
+            }
+        }
+        try {
+            withTimeoutOrNull(12_000L) {
+                repeat(24) {
+                    val (v, a) = YouTubeFeedClient.getCapturedStreams(videoId)
+                    if (!v.isNullOrBlank() && !a.isNullOrBlank()) return@withTimeoutOrNull Unit
+                    delay(500L)
+                }
+            }
+        } finally {
+            withContext(Dispatchers.Main) {
+                webView?.stopLoading()
+                webView?.destroy()
+            }
+        }
+        return YouTubeFeedClient.getCapturedStreams(videoId)
+    }
+
     private suspend fun downloadYouTubeNative(
+        context: Context,
         videoId: String,
         quality: QualityOption,
         workDir: File,
         onProgress: (Float, String) -> Unit
     ): File {
         onProgress(0.05f, "Fetching stream...")
-        val bundle = YouTubeFeedClient.fetchPlayerBundle(videoId)
-            ?: throw IllegalStateException("Could not load video streams from YouTube.")
 
-        val safeTitle = sanitizeFileName(bundle.title).ifBlank { "youtube_$videoId" }
+        // 1. Check if the live WebView player already captured streams for this video
+        var (capturedVid, capturedAud) = YouTubeFeedClient.getCapturedStreams(videoId)
+        val bundle = YouTubeFeedClient.fetchPlayerBundle(videoId)
+
+        // 2. If Innertube returned nothing and nothing was captured yet, sniff via headless WebView
+        if (bundle == null && capturedVid.isNullOrBlank() && capturedAud.isNullOrBlank()) {
+            onProgress(0.06f, "Resolving via YouTube...")
+            val sniffed = captureStreamsViaHeadlessWebView(context, videoId)
+            capturedVid = sniffed.first
+            capturedAud = sniffed.second
+        }
+
+        if (bundle == null && capturedVid.isNullOrBlank() && capturedAud.isNullOrBlank()) {
+            throw IllegalStateException("Could not load video streams from YouTube.")
+        }
+
+        val safeTitle = sanitizeFileName(bundle?.title ?: "youtube_$videoId").ifBlank { "youtube_$videoId" }
 
         if (quality.mediaType == MediaType.AUDIO) {
-            val audioFmt = bundle.adaptiveAudioM4a.firstOrNull()
+            val audioUrl = bundle?.adaptiveAudioM4a?.firstOrNull()?.url ?: capturedAud
                 ?: throw IllegalStateException("No audio stream available.")
+            val ua = bundle?.adaptiveAudioM4a?.firstOrNull()?.userAgent ?: CHROME_UA
             val outFile = File(workDir, "$safeTitle.m4a")
-            downloadStreamToFile(audioFmt.url, audioFmt.userAgent, outFile) { p ->
+            downloadStreamToFile(audioUrl, ua, outFile) { p ->
                 onProgress(0.1f + p * 0.88f, "${(10 + p * 88).toInt()}%")
             }
             return outFile
         }
+
+        if (bundle == null) {
+            val vidUrl = capturedVid ?: throw IllegalStateException("No video stream captured.")
+            if (!capturedAud.isNullOrBlank()) {
+                val vidPart = File(workDir, "v_part.mp4")
+                val audPart = File(workDir, "a_part.m4a")
+                val merged = File(workDir, "$safeTitle.mp4")
+                downloadStreamToFile(vidUrl, CHROME_UA, vidPart) { p ->
+                    onProgress(0.08f + p * 0.57f, "${(8 + p * 57).toInt()}%")
+                }
+                downloadStreamToFile(capturedAud, CHROME_UA, audPart) { p ->
+                    onProgress(0.65f + p * 0.25f, "${(65 + p * 25).toInt()}%")
+                }
+                onProgress(0.92f, "Merging MP4...")
+                val muxedOk = runCatching { muxVideoAndAudio(vidPart, audPart, merged) }.getOrDefault(false)
+                if (muxedOk && merged.exists() && merged.length() > 10_000L) {
+                    onProgress(1f, "100%")
+                    return merged
+                }
+            }
+            val outFile = File(workDir, "$safeTitle.mp4")
+            downloadStreamToFile(vidUrl, CHROME_UA, outFile) { p ->
+                onProgress(0.10f + p * 0.88f, "${(10 + p * 88).toInt()}%")
+            }
+            return outFile
+        }
+
+
 
         val targetHeight = when (quality) {
             QualityOption.VIDEO_360 -> 360

@@ -115,6 +115,23 @@ object AdBlocker {
                         visibility: hidden !important;
                         height: 0 !important;
                     }
+                    ytm-watch, #app, .page-container {
+                        padding-top: 0 !important;
+                        margin-top: 0 !important;
+                    }
+                    #player-container-id,
+                    ytm-player,
+                    .player-container,
+                    .html5-video-player,
+                    .html5-video-container,
+                    video.html5-main-video {
+                        width: 100vw !important;
+                        max-width: 100vw !important;
+                        left: 0 !important;
+                        right: 0 !important;
+                        margin-left: 0 !important;
+                        margin-right: 0 !important;
+                    }
                 `;
                 (document.head || document.documentElement).appendChild(style);
             }

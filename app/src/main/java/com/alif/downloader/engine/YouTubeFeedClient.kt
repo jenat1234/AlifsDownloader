@@ -150,6 +150,34 @@ object YouTubeFeedClient {
     }
 
     private val streamCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val capturedVideoStreams = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val capturedAudioStreams = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    fun capturePlayableUrl(videoId: String?, rawUrl: String?) {
+        if (videoId.isNullOrBlank() || rawUrl.isNullOrBlank()) return
+        if (!rawUrl.contains("googlevideo.com/videoplayback", ignoreCase = true)) return
+        if (rawUrl.contains("&oad=") || rawUrl.contains("adformat=")) return
+
+        // Strip range/rn/rbuf so the URL downloads the full file cleanly
+        val cleanUrl = rawUrl
+            .replace(Regex("[&?]range=[^&]*"), "")
+            .replace(Regex("[&?]rn=[^&]*"), "")
+            .replace(Regex("[&?]rbuf=[^&]*"), "")
+            .replace("?&", "?")
+
+        val lower = cleanUrl.lowercase()
+        if (lower.contains("mime=video%2fmp4") || lower.contains("mime=video/mp4")) {
+            capturedVideoStreams[videoId] = cleanUrl
+        } else if (lower.contains("mime=audio%2fmp4") || lower.contains("mime=audio/mp4")) {
+            capturedAudioStreams[videoId] = cleanUrl
+        } else if (lower.contains("mime=audio")) {
+            capturedAudioStreams.putIfAbsent(videoId, cleanUrl)
+        }
+    }
+
+    fun getCapturedStreams(videoId: String): Pair<String?, String?> {
+        return Pair(capturedVideoStreams[videoId], capturedAudioStreams[videoId])
+    }
 
     private const val PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
 
@@ -207,6 +235,11 @@ object YouTubeFeedClient {
                 "ANDROID",
                 "19.45.38",
                 "com.google.android.youtube/19.45.38 (Linux; U; Android 14; en_US) gzip"
+            ),
+            Triple(
+                "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                "2.0",
+                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
             )
         )
         for ((clientName, clientVersion, ua) in clients) {
@@ -225,8 +258,12 @@ object YouTubeFeedClient {
                         put("androidSdkVersion", 34)
                     }
                 }
+                val ctxObj = JSONObject().put("client", clientObj)
+                if (clientName == "TVHTML5_SIMPLY_EMBEDDED_PLAYER") {
+                    ctxObj.put("thirdParty", JSONObject().put("embedUrl", "https://www.youtube.com/"))
+                }
                 val body = JSONObject().apply {
-                    put("context", JSONObject().put("client", clientObj))
+                    put("context", ctxObj)
                     put("videoId", videoId)
                     put("contentCheckOk", true)
                     put("racyCheckOk", true)
@@ -240,6 +277,14 @@ object YouTubeFeedClient {
                     setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                     setRequestProperty("User-Agent", ua)
                     setRequestProperty("Origin", ORIGIN)
+                    val cookies = runCatching { CookieManager.getInstance().getCookie(ORIGIN).orEmpty() }.getOrDefault("")
+                    if (cookies.isNotBlank()) setRequestProperty("Cookie", cookies)
+                    val sapisid = extractCookieValue(cookies, "SAPISID")
+                        ?: extractCookieValue(cookies, "__Secure-3PAPISID")
+                    if (sapisid != null) {
+                        setRequestProperty("Authorization", buildSapisidHash(sapisid))
+                        setRequestProperty("X-Origin", ORIGIN)
+                    }
                 }
                 OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
                 if (conn.responseCode !in 200..299) return@runCatching null

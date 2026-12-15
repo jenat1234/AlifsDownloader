@@ -911,10 +911,12 @@ private fun NativeShortsTab(state: MainUiState, viewModel: MainViewModel) {
                                     return !u.startsWith("http://") && !u.startsWith("https://")
                                 }
                                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                                    if (state.adBlockerEnabled && AdBlocker.isAdUrl(request?.url?.toString())) {
+                                    val reqUrl = request?.url?.toString()
+                                    if (state.adBlockerEnabled && AdBlocker.isAdUrl(reqUrl)) {
                                         viewModel.incrementBlockedAds()
                                         return AdBlocker.emptyResponse()
                                     }
+                                    YouTubeFeedClient.capturePlayableUrl(short.videoId, reqUrl)
                                     return super.shouldInterceptRequest(view, request)
                                 }
                                 override fun onPageFinished(view: WebView?, url: String?) {
@@ -1256,8 +1258,8 @@ private fun BrowserOverlayScreen(state: MainUiState, viewModel: MainViewModel) {
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.mediaPlaybackRequiresUserGesture = false
-                        settings.useWideViewPort = true
-                        settings.loadWithOverviewMode = true
+                        settings.useWideViewPort = false
+                        settings.loadWithOverviewMode = false
                         CookieManager.getInstance().setAcceptCookie(true)
                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                         webChromeClient = WebChromeClient()
@@ -1272,6 +1274,8 @@ private fun BrowserOverlayScreen(state: MainUiState, viewModel: MainViewModel) {
                                     viewModel.incrementBlockedAds()
                                     return AdBlocker.emptyResponse()
                                 }
+                                val activeVid = YouTubeFeedClient.extractVideoIdFromUrl(currentWatchUrl) ?: video.videoId
+                                YouTubeFeedClient.capturePlayableUrl(activeVid, reqUrl)
                                 return super.shouldInterceptRequest(view, request)
                             }
 
