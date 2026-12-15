@@ -103,7 +103,12 @@ object AdBlocker {
                     .ad-container,
                     .ad-div,
                     [layout*="display-ad"],
-                    ytm-mealbar-promo-renderer {
+                    ytm-mealbar-promo-renderer,
+                    ytm-app-install-banner,
+                    ytm-promo-renderer,
+                    .open-app-button,
+                    a[href*="intent://"],
+                    ytm-upsell-dialog-renderer {
                         display: none !important;
                         visibility: hidden !important;
                         height: 0 !important;

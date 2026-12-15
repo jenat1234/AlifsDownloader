@@ -384,43 +384,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun playFeedVideo(video: YouTubeFeedVideo) {
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    playingFeedVideo = video,
-                    playingStreamUrl = null,
-                    isResolvingStream = true,
-                    isPlayerMinimized = false,
-                    watchDetails = null,
-                    isLoadingWatchDetails = true,
-                    watchComments = emptyList(),
-                    commentsContinuation = null,
-                    createCommentParams = null,
-                    topSortContinuation = null,
-                    newestSortContinuation = null
-                )
-            }
-            launch {
-                val details = YouTubeFeedClient.fetchWatchDetails(video.videoId)
-                _uiState.update {
-                    it.copy(
-                        watchDetails = details,
-                        isLoadingWatchDetails = false,
-                        commentsContinuation = details?.commentsContinuation
-                    )
-                }
-                val cont = details?.commentsContinuation
-                if (!cont.isNullOrBlank()) {
-                    loadWatchComments(cont, reset = true)
-                }
-            }
-            val stream = YouTubeFeedClient.resolvePlayableStreamUrl(video.watchUrl)
-            _uiState.update {
-                it.copy(
-                    playingStreamUrl = stream,
-                    isResolvingStream = false
-                )
-            }
+        _uiState.update {
+            it.copy(
+                playingFeedVideo = video,
+                playingStreamUrl = video.watchUrl,
+                isResolvingStream = false,
+                isPlayerMinimized = false
+            )
         }
     }
 
