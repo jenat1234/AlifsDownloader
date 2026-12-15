@@ -21,6 +21,10 @@ import java.util.UUID
 
 data class MainUiState(
     val urlInput: String = "",
+    val browserUrl: String = "https://m.youtube.com",
+    val activeTab: Int = 0,
+    val showFormatSheet: Boolean = false,
+    val sheetUrl: String = "",
     val mediaType: MediaType = MediaType.VIDEO,
     val selectedQuality: QualityOption = QualityOption.VIDEO_720,
     val isFetchingPreview: Boolean = false,
@@ -35,10 +39,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
-    fun setUrl(url: String, autoFetch: Boolean = false) {
+    fun setActiveTab(tab: Int) {
+        _uiState.update { it.copy(activeTab = tab) }
+    }
+
+    fun openInBrowser(url: String) {
+        _uiState.update { it.copy(browserUrl = url, activeTab = 1) }
+    }
+
+    fun updateBrowserUrl(url: String) {
+        _uiState.update { it.copy(browserUrl = url) }
+    }
+
+    fun openFormatSheet(url: String) {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isBlank()) return
+        _uiState.update {
+            it.copy(
+                showFormatSheet = true,
+                sheetUrl = cleanUrl,
+                urlInput = cleanUrl,
+                preview = null,
+                previewError = null
+            )
+        }
+        fetchPreview(cleanUrl)
+    }
+
+    fun closeFormatSheet() {
+        _uiState.update { it.copy(showFormatSheet = false) }
+    }
+
+    fun setUrl(url: String, autoOpenSheet: Boolean = false) {
         _uiState.update { it.copy(urlInput = url, previewError = null) }
-        if (autoFetch && url.isNotBlank()) {
-            fetchPreview()
+        if (autoOpenSheet && url.startsWith("http", ignoreCase = true)) {
+            openFormatSheet(url)
         }
     }
 
@@ -65,17 +100,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return app.isEngineReady
     }
 
-    fun fetchPreview() {
-        val url = _uiState.value.urlInput.trim()
-        if (url.isBlank()) {
-            _uiState.update { it.copy(previewError = "Please paste a video URL first.") }
-            return
-        }
+    fun fetchPreview(targetUrl: String = _uiState.value.sheetUrl.ifBlank { _uiState.value.urlInput }) {
+        val url = targetUrl.trim()
+        if (url.isBlank()) return
         viewModelScope.launch {
             _uiState.update { it.copy(isFetchingPreview = true, previewError = null, preview = null) }
             if (!waitForEngine()) {
                 _uiState.update {
-                    it.copy(isFetchingPreview = false, previewError = "Download engine is still starting. Try again.")
+                    it.copy(isFetchingPreview = false, previewError = "Engine is initializing...")
                 }
                 return@launch
             }
@@ -90,9 +122,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun startDownload() {
-        val state = _uiState.value
-        val url = state.urlInput.trim()
+    fun startDownload(targetUrl: String = _uiState.value.sheetUrl.ifBlank { _uiState.value.urlInput }, quality: QualityOption = _uiState.value.selectedQuality) {
+        val url = targetUrl.trim()
         if (url.isBlank()) {
             _uiState.update { it.copy(statusBanner = "Please paste a valid URL first.") }
             return
@@ -100,8 +131,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val jobId = UUID.randomUUID().toString().take(8)
         val platform = DownloaderEngine.detectPlatform(url)
-        val initialTitle = state.preview?.title ?: "$platform Media"
-        val quality = state.selectedQuality
+        val initialTitle = _uiState.value.preview?.title ?: "$platform Media"
 
         val newItem = DownloadItem(
             id = jobId,
@@ -116,8 +146,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         _uiState.update {
             it.copy(
+                showFormatSheet = false,
                 downloads = listOf(newItem) + it.downloads,
-                statusBanner = "Started downloading (${quality.label})..."
+                statusBanner = "Downloading ${quality.label}..."
             )
         }
 
@@ -152,14 +183,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         title = result.title,
                         progress = 1f,
-                        statusText = "Saved to Gallery / Files",
+                        statusText = "Saved to Gallery / Music",
                         status = DownloadStatus.COMPLETED,
                         contentUri = result.contentUri,
                         filePath = result.filePath,
                         fileSizeBytes = result.fileSizeBytes
                     )
                 }
-                _uiState.update { it.copy(statusBanner = "Downloaded: ${result.title}") }
+                _uiState.update { it.copy(statusBanner = "Saved: ${result.title}") }
             } catch (e: Exception) {
                 updateItem(jobId) {
                     it.copy(
@@ -168,7 +199,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         errorMessage = e.message ?: "Download error"
                     )
                 }
-                _uiState.update { it.copy(statusBanner = "Download failed: ${e.message}") }
+                _uiState.update { it.copy(statusBanner = "Failed: ${e.message}") }
             }
         }
     }
@@ -187,7 +218,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateEngine() {
         viewModelScope.launch {
-            _uiState.update { it.copy(isUpdatingEngine = true, statusBanner = "Checking for yt-dlp update...") }
+            _uiState.update { it.copy(isUpdatingEngine = true, statusBanner = "Updating yt-dlp engine...") }
             if (!waitForEngine()) {
                 _uiState.update { it.copy(isUpdatingEngine = false, statusBanner = "Engine not ready yet.") }
                 return@launch

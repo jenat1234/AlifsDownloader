@@ -26,6 +26,14 @@ class AlifDownloaderApp : Application() {
                 YoutubeDL.getInstance().init(this@AlifDownloaderApp)
                 FFmpeg.getInstance().init(this@AlifDownloaderApp)
                 isEngineReady = true
+                // Auto-update yt-dlp in background so YouTube never fails with outdated binary
+                try {
+                    YoutubeDL.getInstance().updateYoutubeDL(
+                        this@AlifDownloaderApp,
+                        YoutubeDL.UpdateChannel.NIGHTLY
+                    )
+                } catch (_: Exception) {
+                }
             } catch (e: Exception) {
                 initError = e.message ?: "Failed to initialize download engine"
             }

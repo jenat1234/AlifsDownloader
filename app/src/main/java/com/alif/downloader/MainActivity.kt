@@ -33,7 +33,7 @@ class MainActivity : ComponentActivity() {
             val urlRegex = Regex("""https?://\S+""")
             val extractedUrl = urlRegex.find(sharedText)?.value ?: sharedText.trim()
             if (extractedUrl.isNotBlank()) {
-                viewModel.setUrl(extractedUrl, autoFetch = true)
+                viewModel.setUrl(extractedUrl, autoOpenSheet = true)
             }
         }
     }
