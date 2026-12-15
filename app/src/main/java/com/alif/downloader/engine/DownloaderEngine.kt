@@ -2,6 +2,10 @@ package com.alif.downloader.engine
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -10,12 +14,13 @@ import android.provider.MediaStore
 import com.alif.downloader.data.MediaType
 import com.alif.downloader.data.QualityOption
 import com.alif.downloader.data.VideoPreview
-import com.yausername.youtubedl_android.YoutubeDL
-import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.ByteBuffer
 
 data class DownloadResult(
     val title: String,
@@ -26,169 +31,356 @@ data class DownloadResult(
 
 object DownloaderEngine {
 
+    private const val CHROME_UA =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+
     fun detectPlatform(url: String): String {
-        val u = url.lowercase()
+        val lower = url.lowercase()
         return when {
-            "youtube.com" in u || "youtu.be" in u -> "YouTube"
-            "instagram.com" in u -> "Instagram"
-            "tiktok.com" in u -> "TikTok"
-            "twitter.com" in u || "x.com" in u -> "Twitter / X"
-            "facebook.com" in u || "fb.watch" in u -> "Facebook"
-            "reddit.com" in u || "redd.it" in u -> "Reddit"
-            else -> "Web Media"
+            "youtube.com" in lower || "youtu.be" in lower -> "YouTube"
+            "facebook.com" in lower || "fb.watch" in lower -> "Facebook"
+            "instagram.com" in lower -> "Instagram"
+            "tiktok.com" in lower -> "TikTok"
+            "twitter.com" in lower || "x.com" in lower -> "X / Twitter"
+            else -> "Web Video"
         }
     }
 
     suspend fun fetchPreview(url: String): VideoPreview = withContext(Dispatchers.IO) {
-        val request = YoutubeDLRequest(url).apply {
-            addOption("--no-playlist")
-            addOption("--skip-download")
+        val platform = detectPlatform(url)
+        val ytId = YouTubeFeedClient.extractVideoIdFromUrl(url)
+        if (ytId != null) {
+            val bundle = YouTubeFeedClient.fetchPlayerBundle(ytId)
+            if (bundle != null) {
+                return@withContext VideoPreview(
+                    url = url,
+                    title = bundle.title,
+                    uploader = bundle.author,
+                    durationSec = bundle.durationSec,
+                    thumbnailUrl = bundle.thumbnailUrl,
+                    platform = "YouTube"
+                )
+            }
         }
-        val info = YoutubeDL.getInstance().getInfo(request)
+
+        val html = fetchHtml(url)
+        val title = extractMeta(html, "og:title")
+            ?: extractTitleTag(html)
+            ?: "$platform Video"
+        val thumb = extractMeta(html, "og:image")
         VideoPreview(
             url = url,
-            title = info.title ?: "Untitled Media",
-            uploader = info.uploader ?: detectPlatform(url),
-            durationSec = info.duration,
-            thumbnailUrl = info.thumbnail,
-            platform = detectPlatform(url)
+            title = title,
+            uploader = platform,
+            durationSec = 0,
+            thumbnailUrl = thumb,
+            platform = platform
         )
     }
 
     suspend fun updateEngine(context: Context): String = withContext(Dispatchers.IO) {
-        val status = YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel.NIGHTLY)
-        when (status) {
-            YoutubeDL.UpdateStatus.DONE -> "Engine updated to latest version!"
-            YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> "Engine is already up to date."
-            else -> "Update check finished."
-        }
+        "Native Muka-Style Engine active (zero yt-dlp required)"
     }
 
-    suspend fun download(
+    suspend fun downloadMedia(
         context: Context,
         url: String,
         quality: QualityOption,
         processId: String,
         onProgress: (Float, String) -> Unit
     ): DownloadResult = withContext(Dispatchers.IO) {
-        val workDir = File(context.getExternalFilesDir(null), "work/$processId").apply {
-            if (exists()) deleteRecursively()
-            mkdirs()
-        }
-
-        val platform = detectPlatform(url)
+        val workDir = File(context.cacheDir, "dl_$processId").apply { mkdirs() }
         try {
-            runDownloadAttempt(url, workDir, quality, processId, extraArgs = null, onProgress = onProgress)
-        } catch (firstError: Exception) {
-            val msg = firstError.message.orEmpty()
-            if (platform == "YouTube" && ("403" in msg || "Forbidden" in msg || "nsig" in msg)) {
-                onProgress(0f, "Retrying YouTube client...")
-                workDir.listFiles()?.forEach { it.deleteRecursively() }
-                try {
-                    runDownloadAttempt(
-                        url = url,
-                        workDir = workDir,
-                        quality = quality,
-                        processId = processId,
-                        extraArgs = "youtube:player_client=android_vr,tv,android",
-                        onProgress = onProgress
-                    )
-                } catch (_: Exception) {
-                    // Nuclear fallback for YouTube: progressive format 18 (MP4)
-                    workDir.listFiles()?.forEach { it.deleteRecursively() }
-                    runDownloadAttempt(
-                        url = url,
-                        workDir = workDir,
-                        quality = quality,
-                        processId = processId,
-                        extraArgs = "youtube:player_client=android_vr",
-                        forceFormat = if (quality.mediaType == MediaType.VIDEO) "18/best[ext=mp4]/best" else null,
-                        onProgress = onProgress
-                    )
-                }
+            val ytId = YouTubeFeedClient.extractVideoIdFromUrl(url)
+            val isAudio = quality.mediaType == MediaType.AUDIO
+
+            val outputFile: File = if (ytId != null) {
+                downloadYouTubeNative(ytId, quality, workDir, onProgress)
             } else {
-                throw firstError
+                downloadGenericSocialNative(url, workDir, onProgress)
             }
+
+            val fileSize = outputFile.length()
+            if (fileSize < 4096L) {
+                throw IllegalStateException("Downloaded file is empty or invalid.")
+            }
+
+            val published = publishToMediaStore(context, outputFile, isAudio)
+            DownloadResult(
+                title = outputFile.nameWithoutExtension,
+                contentUri = published.first,
+                filePath = published.second,
+                fileSizeBytes = fileSize
+            )
+        } finally {
+            workDir.deleteRecursively()
         }
-
-        val outputFile = workDir.listFiles()
-            ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
-            ?.maxByOrNull { it.length() }
-            ?: throw IllegalStateException("Downloaded file not found.")
-
-        val fileSize = outputFile.length()
-        val published = publishToMediaStore(context, outputFile, quality.mediaType == MediaType.AUDIO)
-        workDir.deleteRecursively()
-
-        DownloadResult(
-            title = outputFile.nameWithoutExtension,
-            contentUri = published.first,
-            filePath = published.second,
-            fileSizeBytes = fileSize
-        )
     }
 
-    private fun runDownloadAttempt(
+    private suspend fun downloadYouTubeNative(
+        videoId: String,
+        quality: QualityOption,
+        workDir: File,
+        onProgress: (Float, String) -> Unit
+    ): File {
+        onProgress(0.05f, "Fetching stream...")
+        val bundle = YouTubeFeedClient.fetchPlayerBundle(videoId)
+            ?: throw IllegalStateException("Could not load video streams from YouTube.")
+
+        val safeTitle = sanitizeFileName(bundle.title).ifBlank { "youtube_$videoId" }
+
+        if (quality.mediaType == MediaType.AUDIO) {
+            val audioFmt = bundle.adaptiveAudioM4a.firstOrNull()
+                ?: throw IllegalStateException("No audio stream available.")
+            val outFile = File(workDir, "$safeTitle.m4a")
+            downloadStreamToFile(audioFmt.url, audioFmt.userAgent, outFile) { p ->
+                onProgress(0.1f + p * 0.88f, "${(10 + p * 88).toInt()}%")
+            }
+            return outFile
+        }
+
+        val targetHeight = when (quality) {
+            QualityOption.VIDEO_360 -> 360
+            QualityOption.VIDEO_480 -> 480
+            QualityOption.VIDEO_720 -> 720
+            QualityOption.VIDEO_1080 -> 1080
+            else -> 2160
+        }
+
+        // 1. Check if a progressive MP4 matches closely
+        val exactProgressive = bundle.progressiveMp4.firstOrNull { it.height == targetHeight }
+            ?: if (targetHeight <= 360) bundle.progressiveMp4.lastOrNull() else null
+
+        if (exactProgressive != null) {
+            val outFile = File(workDir, "$safeTitle.mp4")
+            downloadStreamToFile(exactProgressive.url, exactProgressive.userAgent, outFile) { p ->
+                onProgress(0.08f + p * 0.90f, "${(8 + p * 90).toInt()}%")
+            }
+            return outFile
+        }
+
+        // 2. Adaptive Video (H.264 MP4) + Audio (M4A) muxed cleanly with Android MediaMuxer
+        val videoFmt = bundle.adaptiveVideoMp4
+            .filter { it.height in 1..targetHeight }
+            .maxByOrNull { it.height }
+            ?: bundle.adaptiveVideoMp4.minByOrNull { it.height }
+        val audioFmt = bundle.adaptiveAudioM4a.firstOrNull()
+
+        if (videoFmt != null && audioFmt != null) {
+            val vidPart = File(workDir, "v_part.mp4")
+            val audPart = File(workDir, "a_part.m4a")
+            val merged = File(workDir, "$safeTitle.mp4")
+
+            downloadStreamToFile(videoFmt.url, videoFmt.userAgent, vidPart) { p ->
+                onProgress(0.05f + p * 0.60f, "${(5 + p * 60).toInt()}%")
+            }
+            downloadStreamToFile(audioFmt.url, audioFmt.userAgent, audPart) { p ->
+                onProgress(0.65f + p * 0.25f, "${(65 + p * 25).toInt()}%")
+            }
+            onProgress(0.92f, "Merging HD MP4...")
+            val muxedOk = runCatching { muxVideoAndAudio(vidPart, audPart, merged) }.getOrDefault(false)
+            if (muxedOk && merged.exists() && merged.length() > 10_000L) {
+                onProgress(1f, "100%")
+                return merged
+            }
+        }
+
+        // 3. Fallback to any progressive MP4
+        val fallbackProg = bundle.progressiveMp4.firstOrNull()
+            ?: throw IllegalStateException("No compatible MP4 stream available.")
+        val outFile = File(workDir, "$safeTitle.mp4")
+        downloadStreamToFile(fallbackProg.url, fallbackProg.userAgent, outFile) { p ->
+            onProgress(0.08f + p * 0.90f, "${(8 + p * 90).toInt()}%")
+        }
+        return outFile
+    }
+
+    private fun downloadGenericSocialNative(
         url: String,
         workDir: File,
-        quality: QualityOption,
-        processId: String,
-        extraArgs: String?,
-        forceFormat: String? = null,
         onProgress: (Float, String) -> Unit
-    ) {
-        val request = YoutubeDLRequest(url).apply {
-            addOption("-o", "${workDir.absolutePath}/%(title).80s.%(ext)s")
-            addOption("--no-playlist")
-            addOption("--windows-filenames")
-            addOption("--concurrent-fragments", "5")
-            addOption("--retries", "3")
-            if (extraArgs != null) {
-                addOption("--extractor-args", extraArgs)
-            }
+    ): File {
+        onProgress(0.08f, "Extracting video...")
+        val html = fetchHtml(url)
+        val title = sanitizeFileName(
+            extractMeta(html, "og:title") ?: extractTitleTag(html) ?: "${detectPlatform(url)}_video"
+        ).ifBlank { "social_video_${System.currentTimeMillis()}" }
 
-            if (forceFormat != null) {
-                addOption("-f", forceFormat)
-            } else {
-                when (quality) {
-                    QualityOption.AUDIO_MP3 -> {
-                        addOption("-f", "bestaudio/best")
-                        addOption("-x")
-                        addOption("--audio-format", "mp3")
-                        addOption("--audio-quality", "192K")
-                    }
-                    QualityOption.AUDIO_M4A -> {
-                        addOption("-f", "bestaudio[ext=m4a]/bestaudio/best")
-                    }
-                    QualityOption.VIDEO_360 -> {
-                        addOption("-f", "best[height<=360][ext=mp4]/bestvideo[height<=360][ext=mp4]+bestaudio[ext=m4a]/best[height<=360]/best")
-                        addOption("--merge-output-format", "mp4")
-                    }
-                    QualityOption.VIDEO_480 -> {
-                        addOption("-f", "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best[height<=480]/best")
-                        addOption("--merge-output-format", "mp4")
-                    }
-                    QualityOption.VIDEO_720 -> {
-                        addOption("-f", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best")
-                        addOption("--merge-output-format", "mp4")
-                    }
-                    QualityOption.VIDEO_1080 -> {
-                        addOption("-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]/best")
-                        addOption("--merge-output-format", "mp4")
-                    }
-                    QualityOption.VIDEO_BEST -> {
-                        addOption("-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best")
-                        addOption("--merge-output-format", "mp4")
+        val mp4Url = extractDirectVideoUrl(html)
+            ?: if (url.lowercase().contains(".mp4")) url else null
+            ?: throw IllegalStateException("Could not find direct video stream. Try playing it in the in-app browser first.")
+
+        val outFile = File(workDir, "$title.mp4")
+        downloadStreamToFile(mp4Url, CHROME_UA, outFile) { p ->
+            onProgress(0.10f + p * 0.88f, "${(10 + p * 88).toInt()}%")
+        }
+        return outFile
+    }
+
+    private fun fetchHtml(url: String): String {
+        return runCatching {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 10000
+                readTimeout = 12000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", CHROME_UA)
+                setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+            }
+            if (conn.responseCode in 200..299) {
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } else ""
+        }.getOrDefault("")
+    }
+
+    private fun extractMeta(html: String, property: String): String? {
+        val p1 = Regex("""<meta[^>]+property=["']$property["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        val p2 = Regex("""<meta[^>]+content=["']([^"']+)["'][^>]+property=["']$property["']""", RegexOption.IGNORE_CASE)
+        return (p1.find(html)?.groupValues?.getOrNull(1) ?: p2.find(html)?.groupValues?.getOrNull(1))
+            ?.replace("&amp;", "&")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    private fun extractTitleTag(html: String): String? {
+        return Regex("""<title[^>]*>([^<]+)</title>""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }
+    }
+
+    private fun extractDirectVideoUrl(html: String): String? {
+        extractMeta(html, "og:video:secure_url")?.let { if (it.startsWith("http")) return it }
+        extractMeta(html, "og:video")?.let { if (it.startsWith("http")) return it }
+
+        val jsonPatterns = listOf(
+            Regex(""""playable_url_quality_hd"\s*:\s*"([^"]+)""""),
+            Regex(""""playable_url"\s*:\s*"([^"]+)""""),
+            Regex(""""video_url"\s*:\s*"([^"]+)""""),
+            Regex(""""playAddr"\s*:\s*"([^"]+)"""")
+        )
+        for (regex in jsonPatterns) {
+            val raw = regex.find(html)?.groupValues?.getOrNull(1) ?: continue
+            val clean = raw.replace("\\/", "/").replace("\\u0026", "&").replace("\\u0025", "%")
+            if (clean.startsWith("http")) return clean
+        }
+
+        val mp4Regex = Regex("""https?://[^\s"'<>\\]+\.mp4[^\s"'<>\\]*""")
+        return mp4Regex.find(html)?.value?.replace("&amp;", "&")
+    }
+
+    private fun downloadStreamToFile(
+        streamUrl: String,
+        userAgent: String,
+        dest: File,
+        onFraction: (Float) -> Unit
+    ) {
+        val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15000
+            readTimeout = 25000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", userAgent)
+        }
+        if (conn.responseCode !in 200..299) {
+            throw IllegalStateException("HTTP ${conn.responseCode} while downloading stream.")
+        }
+        val total = conn.contentLengthLong.coerceAtLeast(1L)
+        conn.inputStream.use { input ->
+            dest.outputStream().use { output ->
+                val buf = ByteArray(32 * 1024)
+                var downloaded = 0L
+                while (true) {
+                    val read = input.read(buf)
+                    if (read == -1) break
+                    output.write(buf, 0, read)
+                    downloaded += read
+                    if (total > 1L) {
+                        onFraction((downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f))
                     }
                 }
             }
         }
+    }
 
-        YoutubeDL.getInstance().execute(request, processId) { progress, _, line ->
-            val pct = if (progress >= 0f) progress.coerceIn(0f, 100f) else 0f
-            val cleanLine = if (pct > 0f) "${pct.toInt()}%" else line.take(36)
-            onProgress(pct / 100f, cleanLine)
+    private fun muxVideoAndAudio(videoFile: File, audioFile: File, outputFile: File): Boolean {
+        val videoExtractor = MediaExtractor()
+        val audioExtractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        try {
+            videoExtractor.setDataSource(videoFile.absolutePath)
+            audioExtractor.setDataSource(audioFile.absolutePath)
+
+            var videoTrackIndex = -1
+            var videoFormat: MediaFormat? = null
+            for (i in 0 until videoExtractor.trackCount) {
+                val fmt = videoExtractor.getTrackFormat(i)
+                if (fmt.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true) {
+                    videoTrackIndex = i
+                    videoFormat = fmt
+                    break
+                }
+            }
+
+            var audioTrackIndex = -1
+            var audioFormat: MediaFormat? = null
+            for (i in 0 until audioExtractor.trackCount) {
+                val fmt = audioExtractor.getTrackFormat(i)
+                if (fmt.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
+                    audioTrackIndex = i
+                    audioFormat = fmt
+                    break
+                }
+            }
+
+            if (videoTrackIndex < 0 || audioTrackIndex < 0 || videoFormat == null || audioFormat == null) {
+                return false
+            }
+
+            videoExtractor.selectTrack(videoTrackIndex)
+            audioExtractor.selectTrack(audioTrackIndex)
+
+            muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val outVideoTrack = muxer.addTrack(videoFormat)
+            val outAudioTrack = muxer.addTrack(audioFormat)
+            muxer.start()
+
+            val buffer = ByteBuffer.allocate(1024 * 1024)
+            val info = MediaCodec.BufferInfo()
+
+            while (true) {
+                val sampleSize = videoExtractor.readSampleData(buffer, 0)
+                if (sampleSize < 0) break
+                info.offset = 0
+                info.size = sampleSize
+                info.presentationTimeUs = videoExtractor.sampleTime
+                info.flags = if ((videoExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                    MediaCodec.BUFFER_FLAG_KEY_FRAME
+                } else 0
+                muxer.writeSampleData(outVideoTrack, buffer, info)
+                videoExtractor.advance()
+            }
+
+            while (true) {
+                val sampleSize = audioExtractor.readSampleData(buffer, 0)
+                if (sampleSize < 0) break
+                info.offset = 0
+                info.size = sampleSize
+                info.presentationTimeUs = audioExtractor.sampleTime
+                info.flags = if ((audioExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                    MediaCodec.BUFFER_FLAG_KEY_FRAME
+                } else 0
+                muxer.writeSampleData(outAudioTrack, buffer, info)
+                audioExtractor.advance()
+            }
+
+            return true
+        } finally {
+            runCatching { muxer?.stop() }
+            runCatching { muxer?.release() }
+            runCatching { videoExtractor.release() }
+            runCatching { audioExtractor.release() }
         }
+    }
+
+    private fun sanitizeFileName(name: String): String {
+        return name.replace(Regex("""[\\/:*?"<>|]"""), "_").trim().take(75)
     }
 
     private fun publishToMediaStore(

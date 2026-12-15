@@ -4,8 +4,6 @@ import android.webkit.CookieManager
 import com.alif.downloader.data.YouTubeCommentItem
 import com.alif.downloader.data.YouTubeFeedVideo
 import com.alif.downloader.data.YouTubeWatchDetails
-import com.yausername.youtubedl_android.YoutubeDL
-import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -155,11 +153,32 @@ object YouTubeFeedClient {
 
     private const val PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
 
+    data class StreamFormat(
+        val itag: Int,
+        val url: String,
+        val mimeType: String,
+        val height: Int,
+        val bitrate: Int,
+        val userAgent: String
+    )
+
+    data class PlayerBundle(
+        val videoId: String,
+        val title: String,
+        val author: String,
+        val durationSec: Int,
+        val thumbnailUrl: String,
+        val progressiveMp4: List<StreamFormat>,
+        val adaptiveVideoMp4: List<StreamFormat>,
+        val adaptiveAudioM4a: List<StreamFormat>,
+        val hlsManifestUrl: String?
+    )
+
     fun invalidateStreamCache(watchUrl: String) {
         streamCache.remove(watchUrl)
     }
 
-    private fun extractVideoIdFromUrl(url: String): String? {
+    fun extractVideoIdFromUrl(url: String): String? {
         val patterns = listOf(
             Regex("[?&]v=([A-Za-z0-9_-]{11})"),
             Regex("youtu\\.be/([A-Za-z0-9_-]{11})"),
@@ -172,7 +191,7 @@ object YouTubeFeedClient {
         return null
     }
 
-    private fun fetchInnertubePlayerStream(videoId: String): String? {
+    suspend fun fetchPlayerBundle(videoId: String): PlayerBundle? = withContext(Dispatchers.IO) {
         val clients = listOf(
             Triple(
                 "ANDROID_VR",
@@ -183,10 +202,15 @@ object YouTubeFeedClient {
                 "IOS",
                 "19.45.4",
                 "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X; en_US)"
+            ),
+            Triple(
+                "ANDROID",
+                "19.45.38",
+                "com.google.android.youtube/19.45.38 (Linux; U; Android 14; en_US) gzip"
             )
         )
         for ((clientName, clientVersion, ua) in clients) {
-            val resolved = runCatching {
+            val bundle = runCatching {
                 val clientObj = JSONObject().apply {
                     put("clientName", clientName)
                     put("clientVersion", clientVersion)
@@ -197,6 +221,8 @@ object YouTubeFeedClient {
                         put("deviceModel", "iPhone16,2")
                         put("osName", "iPhone")
                         put("osVersion", "18.1.0.22B83")
+                    } else if (clientName == "ANDROID") {
+                        put("androidSdkVersion", 34)
                     }
                 }
                 val body = JSONObject().apply {
@@ -208,8 +234,8 @@ object YouTubeFeedClient {
 
                 val conn = (URL(PLAYER_URL).openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
-                    connectTimeout = 8000
-                    readTimeout = 10000
+                    connectTimeout = 9000
+                    readTimeout = 12000
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                     setRequestProperty("User-Agent", ua)
@@ -219,56 +245,95 @@ object YouTubeFeedClient {
                 if (conn.responseCode !in 200..299) return@runCatching null
                 val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
                 val streamingData = json.optJSONObject("streamingData") ?: return@runCatching null
+                val videoDetails = json.optJSONObject("videoDetails")
 
+                val prog = mutableListOf<StreamFormat>()
                 val formats = streamingData.optJSONArray("formats")
                 if (formats != null) {
-                    var fallbackUrl: String? = null
                     for (i in 0 until formats.length()) {
                         val f = formats.optJSONObject(i) ?: continue
                         val fUrl = f.optString("url").takeIf { it.isNotBlank() } ?: continue
                         val mime = f.optString("mimeType")
-                        if (mime.contains("video/mp4", ignoreCase = true)) {
-                            val itag = f.optInt("itag", 0)
-                            if (itag == 22) return@runCatching fUrl
-                            if (itag == 18 || fallbackUrl == null) fallbackUrl = fUrl
+                        if (mime.contains("video/mp4", true)) {
+                            prog.add(
+                                StreamFormat(
+                                    itag = f.optInt("itag", 0),
+                                    url = fUrl,
+                                    mimeType = mime,
+                                    height = f.optInt("height", 360),
+                                    bitrate = f.optInt("bitrate", 0),
+                                    userAgent = ua
+                                )
+                            )
                         }
                     }
-                    if (!fallbackUrl.isNullOrBlank()) return@runCatching fallbackUrl
                 }
 
-                streamingData.optString("hlsManifestUrl").takeIf { it.isNotBlank() }
+                val adapVid = mutableListOf<StreamFormat>()
+                val adapAud = mutableListOf<StreamFormat>()
+                val adaptive = streamingData.optJSONArray("adaptiveFormats")
+                if (adaptive != null) {
+                    for (i in 0 until adaptive.length()) {
+                        val f = adaptive.optJSONObject(i) ?: continue
+                        val fUrl = f.optString("url").takeIf { it.isNotBlank() } ?: continue
+                        val mime = f.optString("mimeType")
+                        if (mime.contains("video/mp4", true) && mime.contains("avc1", true)) {
+                            adapVid.add(
+                                StreamFormat(
+                                    itag = f.optInt("itag", 0),
+                                    url = fUrl,
+                                    mimeType = mime,
+                                    height = f.optInt("height", 0),
+                                    bitrate = f.optInt("bitrate", 0),
+                                    userAgent = ua
+                                )
+                            )
+                        } else if (mime.contains("audio/mp4", true)) {
+                            adapAud.add(
+                                StreamFormat(
+                                    itag = f.optInt("itag", 0),
+                                    url = fUrl,
+                                    mimeType = mime,
+                                    height = 0,
+                                    bitrate = f.optInt("bitrate", 0),
+                                    userAgent = ua
+                                )
+                            )
+                        }
+                    }
+                }
+
+                val hls = streamingData.optString("hlsManifestUrl").takeIf { it.isNotBlank() }
+                if (prog.isEmpty() && adapVid.isEmpty() && adapAud.isEmpty() && hls == null) {
+                    return@runCatching null
+                }
+
+                PlayerBundle(
+                    videoId = videoId,
+                    title = videoDetails?.optString("title").orEmpty().ifBlank { "YouTube Video" },
+                    author = videoDetails?.optString("author").orEmpty().ifBlank { "YouTube" },
+                    durationSec = videoDetails?.optString("lengthSeconds")?.toIntOrNull() ?: 0,
+                    thumbnailUrl = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
+                    progressiveMp4 = prog.sortedByDescending { it.height },
+                    adaptiveVideoMp4 = adapVid.sortedByDescending { it.height },
+                    adaptiveAudioM4a = adapAud.sortedByDescending { it.bitrate },
+                    hlsManifestUrl = hls
+                )
             }.getOrNull()
-            if (!resolved.isNullOrBlank()) return resolved
+            if (bundle != null) return@withContext bundle
         }
-        return null
+        null
     }
 
     suspend fun resolvePlayableStreamUrl(watchUrl: String): String? = withContext(Dispatchers.IO) {
         streamCache[watchUrl]?.let { return@withContext it }
-
-        val videoId = extractVideoIdFromUrl(watchUrl)
-        val fastUrl = if (videoId != null) fetchInnertubePlayerStream(videoId) else null
-        if (!fastUrl.isNullOrBlank()) {
-            streamCache[watchUrl] = fastUrl
-            return@withContext fastUrl
+        val videoId = extractVideoIdFromUrl(watchUrl) ?: return@withContext null
+        val bundle = fetchPlayerBundle(videoId) ?: return@withContext null
+        val best = bundle.progressiveMp4.firstOrNull()?.url ?: bundle.hlsManifestUrl
+        if (!best.isNullOrBlank()) {
+            streamCache[watchUrl] = best
         }
-
-        val resolved = runCatching {
-            val req = YoutubeDLRequest(watchUrl).apply {
-                addOption("--no-playlist")
-                addOption("-f", "18/22/best[ext=mp4][acodec!=none][vcodec!=none]/best[acodec!=none][vcodec!=none]/best")
-                addOption("--extractor-args", "youtube:player_client=android_vr,tv,android")
-            }
-            val info = YoutubeDL.getInstance().getInfo(req)
-            info.url?.takeIf { it.isNotBlank() }
-                ?: info.formats?.lastOrNull {
-                    !it.url.isNullOrBlank() && it.vcodec != "none" && it.acodec != "none"
-                }?.url
-        }.getOrNull()
-        if (!resolved.isNullOrBlank()) {
-            streamCache[watchUrl] = resolved
-        }
-        resolved
+        best
     }
 
     private fun extractVideos(root: JSONObject, shortsOnly: Boolean): List<YouTubeFeedVideo> {

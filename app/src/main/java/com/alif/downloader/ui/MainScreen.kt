@@ -408,7 +408,7 @@ private fun NativeHomeTab(state: MainUiState, viewModel: MainViewModel) {
             OutlinedTextField(
                 value = state.urlInput,
                 onValueChange = { viewModel.setUrl(it) },
-                placeholder = { Text("Search or paste link here", fontSize = 13.sp, maxLines = 1) },
+                placeholder = { Text("Search or paste link", fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 singleLine = true,
                 modifier = Modifier.weight(1f),
                 shape = RoundedCornerShape(50),
@@ -966,41 +966,31 @@ private fun NativeShortsTab(state: MainUiState, viewModel: MainViewModel) {
                 Icon(Icons.Filled.Refresh, contentDescription = "Refresh Shorts", tint = Color.White)
             }
 
-            Column(
+            Row(
                 modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 14.dp, bottom = 28.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(18.dp)
+                    .align(Alignment.TopStart)
+                    .padding(top = 12.dp, start = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    IconButton(onClick = { viewModel.openBrowserModal(short.watchUrl) }) {
-                        Icon(Icons.Filled.Comment, contentDescription = "Subscribe & Comment", tint = Color.White, modifier = Modifier.size(28.dp))
-                    }
-                    Text("Comment", color = Color.White, fontSize = 11.sp)
+                Button(
+                    onClick = { viewModel.openFormatSheet(short.watchUrl, short) },
+                    colors = ButtonDefaults.buttonColors(containerColor = SnaptubeRed, contentColor = Color.White),
+                    shape = RoundedCornerShape(50),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Icon(Icons.Filled.Download, contentDescription = "Download", modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Download", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    IconButton(onClick = { viewModel.shareText(short.watchUrl) }) {
-                        Icon(Icons.Filled.Share, contentDescription = "Share", tint = Color.White, modifier = Modifier.size(28.dp))
-                    }
-                    Text("Share", color = Color.White, fontSize = 11.sp)
+                IconButton(
+                    onClick = { viewModel.shareText(short.watchUrl) },
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.45f))
+                ) {
+                    Icon(Icons.Filled.Share, contentDescription = "Share", tint = Color.White, modifier = Modifier.size(18.dp))
                 }
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    IconButton(onClick = { viewModel.openFormatSheet(short.watchUrl, short) }) {
-                        Icon(Icons.Filled.Download, contentDescription = "Download", tint = SnaptubeYellow, modifier = Modifier.size(30.dp))
-                    }
-                    Text("Download", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                }
-            }
-
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(start = 16.dp, end = 80.dp, bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Text("@${short.channel}", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                Text(short.title, color = Color.White, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -1812,7 +1802,7 @@ private fun AccountMeTab(state: MainUiState, viewModel: MainViewModel) {
                 )
                 AccountActionRow(
                     icon = Icons.Filled.Refresh,
-                    title = if (state.isUpdatingEngine) "Updating yt-dlp..." else "Update yt-dlp Engine",
+                    title = "Native Engine (No yt-dlp)",
                     onClick = { viewModel.updateEngine() }
                 )
                 AccountActionRow(

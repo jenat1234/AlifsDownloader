@@ -1,3 +1,1 @@
-# Keep youtubedl-android classes
--keep class com.yausername.youtubedl_android.** { *; }
--keep class com.yausername.ffmpeg.** { *; }
+# Pure Native Android Engine (no yt-dlp)

@@ -73,6 +73,4 @@ dependencies {
     implementation("androidx.media3:media3-ui:1.4.1")
 
     // Standalone yt-dlp + FFmpeg engine for Android
-    implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
-    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
 }

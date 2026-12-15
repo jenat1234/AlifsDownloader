@@ -108,7 +108,9 @@ object AdBlocker {
                     ytm-promo-renderer,
                     .open-app-button,
                     a[href*="intent://"],
-                    ytm-upsell-dialog-renderer {
+                    ytm-upsell-dialog-renderer,
+                    ytm-mobile-topbar-renderer,
+                    .mobile-topbar-header {
                         display: none !important;
                         visibility: hidden !important;
                         height: 0 !important;
