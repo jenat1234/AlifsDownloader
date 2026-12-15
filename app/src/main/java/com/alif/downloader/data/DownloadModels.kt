@@ -1,0 +1,58 @@
+package com.alif.downloader.data
+
+import android.net.Uri
+
+enum class MediaType(val label: String) {
+    VIDEO("Video"),
+    AUDIO("Audio")
+}
+
+enum class QualityOption(
+    val id: String,
+    val label: String,
+    val badge: String,
+    val mediaType: MediaType
+) {
+    VIDEO_360("360p", "360p", "Fast", MediaType.VIDEO),
+    VIDEO_480("480p", "480p", "SD", MediaType.VIDEO),
+    VIDEO_720("720p", "720p", "HD", MediaType.VIDEO),
+    VIDEO_1080("1080p", "1080p", "Full HD", MediaType.VIDEO),
+    VIDEO_BEST("best", "Best", "Max", MediaType.VIDEO),
+    AUDIO_MP3("audio_mp3", "MP3", "192k", MediaType.AUDIO),
+    AUDIO_M4A("audio_m4a", "M4A", "Fast", MediaType.AUDIO);
+
+    companion object {
+        fun forType(type: MediaType): List<QualityOption> =
+            entries.filter { it.mediaType == type }
+    }
+}
+
+data class VideoPreview(
+    val url: String,
+    val title: String,
+    val uploader: String,
+    val durationSec: Int,
+    val thumbnailUrl: String?,
+    val platform: String
+)
+
+enum class DownloadStatus {
+    DOWNLOADING,
+    COMPLETED,
+    FAILED
+}
+
+data class DownloadItem(
+    val id: String,
+    val title: String,
+    val platform: String,
+    val formatLabel: String,
+    val isAudio: Boolean,
+    val progress: Float = 0f,
+    val statusText: String = "Starting...",
+    val status: DownloadStatus = DownloadStatus.DOWNLOADING,
+    val contentUri: Uri? = null,
+    val filePath: String? = null,
+    val fileSizeBytes: Long = 0L,
+    val errorMessage: String? = null
+)
