@@ -233,24 +233,86 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(browserUrl = url) }
     }
 
+    private var homeRefreshIndex = 0
+    private var musicRefreshIndex = 0
+    private var shortsRefreshIndex = 0
+
+    private fun pickFreshQuery(category: HomeCategory): String {
+        val pool = when (category) {
+            HomeCategory.ALL -> listOf(
+                "trending bangla music video 2026",
+                "bangla new natok 2026",
+                "bangladesh trending videos today",
+                "bangla viral song 2026",
+                "football highlights goals",
+                "bangla tech review vlog"
+            )
+            HomeCategory.MUSIC -> listOf(
+                "bangla song mix tahsan warfaze artcell",
+                "bangla new song 2026 official",
+                "arijit singh bangla hindi hits",
+                "bangla band rock songs live"
+            )
+            HomeCategory.MIXES -> listOf(
+                "best acoustic rock music mix",
+                "lofi chill bangla mix",
+                "nonstop bangla party mix",
+                "coke studio bangla all songs"
+            )
+            HomeCategory.TRENDING -> listOf(
+                "trending bangladesh youtube",
+                "most popular bangla video today",
+                "viral video bangladesh 2026"
+            )
+            HomeCategory.PODCASTS -> listOf(
+                "bangla podcast interview",
+                "bangla motivational talk show",
+                "bangla storytelling podcast"
+            )
+            HomeCategory.SUBSCRIPTIONS -> listOf(category.query)
+        }
+        val q = pool[homeRefreshIndex % pool.size]
+        homeRefreshIndex++
+        return q
+    }
+
     fun loadHomeFeed(category: HomeCategory) {
         viewModelScope.launch {
+            val isRefresh = _uiState.value.homeVideos.isNotEmpty() && _uiState.value.selectedHomeCategory == category
             _uiState.update { it.copy(selectedHomeCategory = category, isLoadingHome = true) }
-            val videos = if (category == HomeCategory.SUBSCRIPTIONS) {
+            val query = if (isRefresh) pickFreshQuery(category) else category.query
+            val prevIds = _uiState.value.homeVideos.map { it.videoId }.toSet()
+
+            val rawVideos = if (category == HomeCategory.SUBSCRIPTIONS) {
                 YouTubeFeedClient.fetchSubscriptions()
             } else {
-                YouTubeFeedClient.fetchHomeFeed(category.query, usePersonalizedHome = (category == HomeCategory.ALL))
-            }
-            val shorts = if (_uiState.value.homeShorts.isEmpty()) {
-                YouTubeFeedClient.fetchShorts("#shorts bangla viral")
+                // On refresh, alternate personalized home with fresh trending/query results so new videos appear immediately
+                val usePersonal = (category == HomeCategory.ALL) && (!isRefresh || homeRefreshIndex % 2 == 0)
+                YouTubeFeedClient.fetchHomeFeed(query, usePersonalizedHome = usePersonal)
+            }.filterNot { it.isShort }
+
+            val orderedVideos = if (isRefresh) {
+                val fresh = rawVideos.filter { it.videoId !in prevIds }
+                val existing = rawVideos.filter { it.videoId in prevIds }.shuffled()
+                (fresh + existing).ifEmpty { rawVideos.shuffled() }
             } else {
-                _uiState.value.homeShorts
+                rawVideos
             }
+
+            val shortsQueries = listOf(
+                "#shorts bangla viral",
+                "#shorts trending music",
+                "#shorts cricket football",
+                "#shorts funny comedy"
+            )
+            val shorts = YouTubeFeedClient.fetchShorts(shortsQueries[homeRefreshIndex % shortsQueries.size])
+                .let { if (isRefresh) it.shuffled() else it }
+
             _uiState.update {
                 it.copy(
                     isLoadingHome = false,
-                    homeVideos = videos.filterNot { v -> v.isShort },
-                    homeShorts = shorts
+                    homeVideos = orderedVideos,
+                    homeShorts = if (shorts.isNotEmpty()) shorts else it.homeShorts
                 )
             }
         }
@@ -278,15 +340,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun loadMusicFeed(customQuery: String? = null) {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingMusic = true) }
-            val videoQuery = customQuery?.takeIf { it.isNotBlank() } ?: "bangla official music video 2026"
-            val mixQuery = customQuery?.takeIf { it.isNotBlank() } ?: "warfaze tahsan artcell mix song"
+            val videoPool = listOf(
+                "bangla official music video 2026",
+                "new bangla romantic song 2026",
+                "coke studio bangla season",
+                "hindi bangla hit music video"
+            )
+            val mixPool = listOf(
+                "warfaze tahsan artcell mix song",
+                "shironamhin nemesis aurthohin mix",
+                "bangla acoustic unplugged mix",
+                "chill lofi bangla hits"
+            )
+            val videoQuery = customQuery?.takeIf { it.isNotBlank() } ?: videoPool[musicRefreshIndex % videoPool.size]
+            val mixQuery = customQuery?.takeIf { it.isNotBlank() } ?: mixPool[musicRefreshIndex % mixPool.size]
+            musicRefreshIndex++
             val vids = YouTubeFeedClient.searchVideos(videoQuery)
             val mixes = YouTubeFeedClient.searchVideos(mixQuery)
             _uiState.update {
                 it.copy(
                     isLoadingMusic = false,
-                    musicVideos = vids.take(10),
-                    musicMixes = mixes.take(15)
+                    musicVideos = vids.shuffled().take(10),
+                    musicMixes = mixes.shuffled().take(15)
                 )
             }
         }
@@ -295,7 +370,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun loadShortsFeed() {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingShorts = true) }
-            val shorts = YouTubeFeedClient.fetchShorts("#shorts bangla funny music")
+            val pool = listOf(
+                "#shorts bangla funny music",
+                "#shorts viral bangladesh",
+                "#shorts football cricket highlights",
+                "#shorts new song status"
+            )
+            val q = pool[shortsRefreshIndex % pool.size]
+            shortsRefreshIndex++
+            val shorts = YouTubeFeedClient.fetchShorts(q).shuffled()
             _uiState.update { it.copy(isLoadingShorts = false, shortsFeed = shorts) }
         }
     }

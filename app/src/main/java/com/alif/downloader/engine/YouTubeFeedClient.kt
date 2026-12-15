@@ -153,16 +153,117 @@ object YouTubeFeedClient {
 
     private val streamCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 
+    private const val PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+
+    fun invalidateStreamCache(watchUrl: String) {
+        streamCache.remove(watchUrl)
+    }
+
+    private fun extractVideoIdFromUrl(url: String): String? {
+        val patterns = listOf(
+            Regex("[?&]v=([A-Za-z0-9_-]{11})"),
+            Regex("youtu\\.be/([A-Za-z0-9_-]{11})"),
+            Regex("/shorts/([A-Za-z0-9_-]{11})"),
+            Regex("/embed/([A-Za-z0-9_-]{11})")
+        )
+        for (regex in patterns) {
+            regex.find(url)?.groupValues?.getOrNull(1)?.let { return it }
+        }
+        return null
+    }
+
+    private fun fetchInnertubePlayerStream(videoId: String): String? {
+        val clients = listOf(
+            Triple(
+                "ANDROID_VR",
+                "1.60.19",
+                "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 14; en_US; Quest 3; Build/SQ3A.220605.009.A1) gzip"
+            ),
+            Triple(
+                "IOS",
+                "19.45.4",
+                "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X; en_US)"
+            )
+        )
+        for ((clientName, clientVersion, ua) in clients) {
+            val resolved = runCatching {
+                val clientObj = JSONObject().apply {
+                    put("clientName", clientName)
+                    put("clientVersion", clientVersion)
+                    put("hl", "en")
+                    put("gl", "BD")
+                    if (clientName == "IOS") {
+                        put("deviceMake", "Apple")
+                        put("deviceModel", "iPhone16,2")
+                        put("osName", "iPhone")
+                        put("osVersion", "18.1.0.22B83")
+                    }
+                }
+                val body = JSONObject().apply {
+                    put("context", JSONObject().put("client", clientObj))
+                    put("videoId", videoId)
+                    put("contentCheckOk", true)
+                    put("racyCheckOk", true)
+                }.toString()
+
+                val conn = (URL(PLAYER_URL).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 8000
+                    readTimeout = 10000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                    setRequestProperty("User-Agent", ua)
+                    setRequestProperty("Origin", ORIGIN)
+                }
+                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
+                if (conn.responseCode !in 200..299) return@runCatching null
+                val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                val streamingData = json.optJSONObject("streamingData") ?: return@runCatching null
+
+                val formats = streamingData.optJSONArray("formats")
+                if (formats != null) {
+                    var fallbackUrl: String? = null
+                    for (i in 0 until formats.length()) {
+                        val f = formats.optJSONObject(i) ?: continue
+                        val fUrl = f.optString("url").takeIf { it.isNotBlank() } ?: continue
+                        val mime = f.optString("mimeType")
+                        if (mime.contains("video/mp4", ignoreCase = true)) {
+                            val itag = f.optInt("itag", 0)
+                            if (itag == 22) return@runCatching fUrl
+                            if (itag == 18 || fallbackUrl == null) fallbackUrl = fUrl
+                        }
+                    }
+                    if (!fallbackUrl.isNullOrBlank()) return@runCatching fallbackUrl
+                }
+
+                streamingData.optString("hlsManifestUrl").takeIf { it.isNotBlank() }
+            }.getOrNull()
+            if (!resolved.isNullOrBlank()) return resolved
+        }
+        return null
+    }
+
     suspend fun resolvePlayableStreamUrl(watchUrl: String): String? = withContext(Dispatchers.IO) {
         streamCache[watchUrl]?.let { return@withContext it }
+
+        val videoId = extractVideoIdFromUrl(watchUrl)
+        val fastUrl = if (videoId != null) fetchInnertubePlayerStream(videoId) else null
+        if (!fastUrl.isNullOrBlank()) {
+            streamCache[watchUrl] = fastUrl
+            return@withContext fastUrl
+        }
+
         val resolved = runCatching {
             val req = YoutubeDLRequest(watchUrl).apply {
                 addOption("--no-playlist")
-                addOption("-f", "18/best[height<=480][ext=mp4]/best[ext=mp4]/best")
-                addOption("--extractor-args", "youtube:player_client=android_vr,android")
+                addOption("-f", "18/22/best[ext=mp4][acodec!=none][vcodec!=none]/best[acodec!=none][vcodec!=none]/best")
+                addOption("--extractor-args", "youtube:player_client=android_vr,tv,android")
             }
             val info = YoutubeDL.getInstance().getInfo(req)
-            info.url
+            info.url?.takeIf { it.isNotBlank() }
+                ?: info.formats?.lastOrNull {
+                    !it.url.isNullOrBlank() && it.vcodec != "none" && it.acodec != "none"
+                }?.url
         }.getOrNull()
         if (!resolved.isNullOrBlank()) {
             streamCache[watchUrl] = resolved

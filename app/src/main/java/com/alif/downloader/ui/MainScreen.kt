@@ -51,7 +51,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
@@ -104,16 +107,28 @@ fun MainScreen(viewModel: MainViewModel) {
 
     val watchContext = LocalContext.current
     val sharedWatchPlayer = remember {
-        ExoPlayer.Builder(watchContext).build().apply {
-            playWhenReady = true
-        }
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent("com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 14; en_US; Quest 3; Build/SQ3A.220605.009.A1) gzip")
+            .setAllowCrossProtocolRedirects(true)
+        ExoPlayer.Builder(watchContext)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
+            .build().apply {
+                playWhenReady = true
+            }
     }
     var isWatchPlaying by remember { mutableStateOf(false) }
+    var watchPlayerError by remember { mutableStateOf(false) }
 
     DisposableEffect(sharedWatchPlayer) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 isWatchPlaying = isPlaying
+                if (isPlaying) watchPlayerError = false
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                watchPlayerError = true
+                state.playingFeedVideo?.watchUrl?.let { YouTubeFeedClient.invalidateStreamCache(it) }
             }
         }
         sharedWatchPlayer.addListener(listener)
@@ -126,6 +141,7 @@ fun MainScreen(viewModel: MainViewModel) {
     LaunchedEffect(state.playingStreamUrl) {
         val url = state.playingStreamUrl
         if (!url.isNullOrBlank()) {
+            watchPlayerError = false
             sharedWatchPlayer.setMediaItem(MediaItem.fromUri(url))
             sharedWatchPlayer.prepare()
             sharedWatchPlayer.playWhenReady = true
@@ -145,6 +161,7 @@ fun MainScreen(viewModel: MainViewModel) {
             exoPlayer = sharedWatchPlayer,
             streamUrl = state.playingStreamUrl,
             isResolving = state.isResolvingStream,
+            playbackFailed = watchPlayerError || (!state.isResolvingStream && state.playingStreamUrl.isNullOrBlank()),
             state = state,
             viewModel = viewModel,
             onMinimize = { viewModel.minimizePlayer() },
@@ -830,10 +847,15 @@ private fun NativeShortsTab(state: MainUiState, viewModel: MainViewModel) {
     val pagerState = rememberPagerState(pageCount = { state.shortsFeed.size })
     var isShortBuffering by remember { mutableStateOf(true) }
     val exoPlayer = remember {
-        ExoPlayer.Builder(context).build().apply {
-            repeatMode = Player.REPEAT_MODE_ONE
-            playWhenReady = true
-        }
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent("com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 14; en_US; Quest 3; Build/SQ3A.220605.009.A1) gzip")
+            .setAllowCrossProtocolRedirects(true)
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
+            .build().apply {
+                repeatMode = Player.REPEAT_MODE_ONE
+                playWhenReady = true
+            }
     }
 
     DisposableEffect(Unit) {
@@ -962,6 +984,7 @@ private fun NativeVideoPlayerScreen(
     exoPlayer: ExoPlayer,
     streamUrl: String?,
     isResolving: Boolean,
+    playbackFailed: Boolean,
     state: MainUiState,
     viewModel: MainViewModel,
     onMinimize: () -> Unit,
@@ -988,14 +1011,47 @@ private fun NativeVideoPlayerScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        // 16:9 Ad-free ExoPlayer Header
+        // 16:9 Ad-free ExoPlayer Header (with automatic AdGuard Web Player fallback if stream fails)
+        var useWebFallback by remember(video.videoId) { mutableStateOf(false) }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
                 .background(Color.Black)
         ) {
-            if (streamUrl != null) {
+            if (useWebFallback || (playbackFailed && streamUrl == null)) {
+                AndroidView(
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.mediaPlaybackRequiresUserGesture = false
+                            CookieManager.getInstance().setAcceptCookie(true)
+                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                            webChromeClient = WebChromeClient()
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldInterceptRequest(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): WebResourceResponse? {
+                                    if (state.adBlockerEnabled && AdBlocker.isAdUrl(request?.url?.toString())) {
+                                        viewModel.incrementBlockedAds()
+                                        return AdBlocker.emptyResponse()
+                                    }
+                                    return super.shouldInterceptRequest(view, request)
+                                }
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    if (state.adBlockerEnabled) {
+                                        view?.evaluateJavascript(AdBlocker.youtubeAdSkipJs, null)
+                                    }
+                                }
+                            }
+                            loadUrl("https://www.youtube.com/embed/${video.videoId}?autoplay=1&playsinline=1&rel=0")
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else if (streamUrl != null && !playbackFailed) {
                 AndroidView(
                     factory = { ctx ->
                         PlayerView(ctx).apply {
@@ -1014,6 +1070,30 @@ private fun NativeVideoPlayerScreen(
                 )
                 if (isResolving) {
                     CircularProgressIndicator(color = SnaptubeRed, modifier = Modifier.align(Alignment.Center))
+                } else if (playbackFailed) {
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(14.dp))
+                            .padding(14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("Switching to Ad-Free Player...", color = Color.White, fontSize = 12.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { viewModel.playFeedVideo(video) },
+                                colors = ButtonDefaults.buttonColors(containerColor = SnaptubeRed)
+                            ) {
+                                Text("Retry", fontSize = 12.sp)
+                            }
+                            OutlinedButton(
+                                onClick = { useWebFallback = true }
+                            ) {
+                                Text("Web Player", color = Color.White, fontSize = 12.sp)
+                            }
+                        }
+                    }
                 }
             }
 
